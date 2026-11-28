@@ -634,14 +634,14 @@ mod manifest_capture_retry_tests {
 				}),
 			)
 			.unwrap();
-		let reaped = Arc::new(Mutex::new(Vec::<SystemTime>::new()));
-		let reaper_calls = Arc::clone(&reaped);
+		let watched = Arc::new(Mutex::new(Vec::<SystemTime>::new()));
+		let watch_calls = Arc::clone(&watched);
 		core.register_studio_quick_save(crate::quick_save::StudioQuickSaveHost {
 			quick_save_file: quick_save_file.clone(),
 			lock_file: directory.join("studio-quick-save.lock"),
-			reaper: Arc::new(move |since| {
-				reaper_calls.lock().unwrap().push(since);
-				Ok(1)
+			test_sessions: Arc::new(move |since| {
+				watch_calls.lock().unwrap().push(since);
+				Ok(0)
 			}),
 		})
 		.unwrap();
@@ -692,9 +692,9 @@ mod manifest_capture_retry_tests {
 		assert!(message.contains("quick save"), "{message}");
 		assert!(elapsed < Duration::from_secs(30), "{elapsed:?}");
 		assert_eq!(
-			reaped.lock().unwrap().len(),
+			watched.lock().unwrap().len(),
 			1,
-			"the quick-save test server must be stopped exactly once"
+			"the capture must wait once for its quick-save test to end itself"
 		);
 	}
 
@@ -703,7 +703,7 @@ mod manifest_capture_retry_tests {
 		directory: PathBuf,
 		served_place: PathBuf,
 		quick_save_file: PathBuf,
-		reaped: Arc<Mutex<usize>>,
+		watched: Arc<Mutex<usize>>,
 	}
 
 	/// Rewrite `place` as Studio saves it at Studio change generation `generation`.
@@ -783,14 +783,14 @@ mod manifest_capture_retry_tests {
 				}),
 			)
 			.unwrap();
-		let reaped = Arc::new(Mutex::new(0));
-		let reaper_calls = Arc::clone(&reaped);
+		let watched = Arc::new(Mutex::new(0));
+		let watch_calls = Arc::clone(&watched);
 		core.register_studio_quick_save(crate::quick_save::StudioQuickSaveHost {
 			quick_save_file: quick_save_file.clone(),
 			lock_file: directory.join("studio-quick-save.lock"),
-			reaper: Arc::new(move |_| {
-				*reaper_calls.lock().unwrap() += 1;
-				Ok(1)
+			test_sessions: Arc::new(move |_| {
+				*watch_calls.lock().unwrap() += 1;
+				Ok(0)
 			}),
 		})
 		.unwrap();
@@ -834,7 +834,7 @@ mod manifest_capture_retry_tests {
 			directory,
 			served_place,
 			quick_save_file,
-			reaped,
+			watched,
 		}
 	}
 
@@ -899,7 +899,7 @@ mod manifest_capture_retry_tests {
 
 		let message = session.core.capture_before_shutdown().unwrap();
 		let plugin = plugin.join().unwrap();
-		let reaped = *session.reaped.lock().unwrap();
+		let watched = *session.watched.lock().unwrap();
 		session.core.stop_automatic_capture_monitor();
 		let QuickSaveSession { core, directory, .. } = session;
 		drop(core);
@@ -910,7 +910,10 @@ mod manifest_capture_retry_tests {
 			"shutdown must quick-save even when the change generation looks idle"
 		);
 		assert!(message.contains("quick save"), "{message}");
-		assert_eq!(reaped, 1);
+		assert_eq!(
+			watched, 1,
+			"shutdown waits for its quick-save test to end before closing Studio"
+		);
 	}
 
 	#[test]
@@ -922,7 +925,7 @@ mod manifest_capture_retry_tests {
 		let message = session.core.capture_before_shutdown().unwrap();
 		let elapsed = started.elapsed();
 		let plugin = plugin.join().unwrap();
-		let reaped = *session.reaped.lock().unwrap();
+		let watched = *session.watched.lock().unwrap();
 		session.core.stop_automatic_capture_monitor();
 		let QuickSaveSession { core, directory, .. } = session;
 		drop(core);
@@ -935,7 +938,7 @@ mod manifest_capture_retry_tests {
 		);
 		assert!(message.contains("retained valid manifest"), "{message}");
 		assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
-		assert_eq!(reaped, 0, "a test that never started has nothing to stop");
+		assert_eq!(watched, 0, "a test that never started has nothing to wait for");
 	}
 
 	#[test]
@@ -948,7 +951,7 @@ mod manifest_capture_retry_tests {
 
 		let message = session.core.capture_before_shutdown().unwrap();
 		let plugin = plugin.join().unwrap();
-		let reaped = *session.reaped.lock().unwrap();
+		let watched = *session.watched.lock().unwrap();
 		session.core.stop_automatic_capture_monitor();
 		let QuickSaveSession { core, directory, .. } = session;
 		drop(core);
@@ -956,7 +959,10 @@ mod manifest_capture_retry_tests {
 
 		assert!(plugin.quick_save_requested);
 		assert!(message.contains("Studio quick save"), "{message}");
-		assert_eq!(reaped, 1);
+		assert_eq!(
+			watched, 1,
+			"shutdown waits for its quick-save test to end before closing Studio"
+		);
 	}
 
 	#[test]

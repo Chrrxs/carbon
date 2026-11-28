@@ -3,9 +3,15 @@
 //! `StudioTestService:ExecuteMultiplayerTestAsync` runs Studio's Start Server
 //! action. Before that action launches the test server, Studio serializes the
 //! complete edit DataModel with its native place saver to `server.rbxl`. The
-//! Carbon plugin starts that test on request, Carbon stops the test-server
-//! processes it caused, and a private copy of the save is staged for the
-//! ordinary recovery decoder. Studio auto-recovery remains the fallback.
+//! Carbon plugin starts that test on request and a private copy of the save is
+//! staged for the ordinary recovery decoder. Studio auto-recovery remains the
+//! fallback.
+//!
+//! Carbon never stops the test itself. Its server and client sign in during
+//! their first seconds, and a Studio process stopped mid sign-in can revoke the
+//! credential every Studio on the host shares, signing them all out. The test
+//! server's Carbon plugin ends the test once its client has joined, and Carbon
+//! waits for that, so a stopping session never closes Studio under a test.
 
 use std::{
 	fs,
@@ -21,9 +27,14 @@ use crate::recovery::RecoveryFingerprint;
 
 const QUICK_SAVE_TIMEOUT: Duration = Duration::from_secs(60);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long a quick-save test may take to start, let its client join, and end
+/// itself. The test server's plugin ends it after at most a minute.
+const TEST_END_TIMEOUT: Duration = Duration::from_secs(120);
+const TEST_END_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// An earlier quick save may first wait for the cross-process lock, then for
-/// Studio, then stop its test server and stage its copy.
-const IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(LOCK_TIMEOUT.as_secs() + QUICK_SAVE_TIMEOUT.as_secs() + 15);
+/// Studio, then stage its copy and wait for its test to end.
+const IN_FLIGHT_TIMEOUT: Duration =
+	Duration::from_secs(LOCK_TIMEOUT.as_secs() + QUICK_SAVE_TIMEOUT.as_secs() + TEST_END_TIMEOUT.as_secs() + 15);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const STABLE_POLLS: usize = 2;
 /// The test server starts right after Studio finishes the save. Only processes
@@ -32,9 +43,9 @@ const TEST_SERVER_START_MARGIN: Duration = Duration::from_secs(10);
 const STAGED_PREFIX: &str = "quick-save-";
 const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 
-/// Stops the test-server and test-client processes Studio started at or after
-/// the given time, returning how many processes were stopped.
-pub(crate) type TestSessionReaper = Arc<dyn Fn(SystemTime) -> Result<usize> + Send + Sync>;
+/// Counts the test-server and test-client processes Studio started at or after
+/// the given time that are still running. It only observes; nothing stops them.
+pub(crate) type TestSessionWatch = Arc<dyn Fn(SystemTime) -> Result<usize> + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct StudioQuickSaveHost {
@@ -42,7 +53,7 @@ pub(crate) struct StudioQuickSaveHost {
 	pub(crate) quick_save_file: PathBuf,
 	/// Serializes quick saves across Carbon processes on this host.
 	pub(crate) lock_file: PathBuf,
-	pub(crate) reaper: TestSessionReaper,
+	pub(crate) test_sessions: TestSessionWatch,
 }
 
 /// One armed quick save. It holds the cross-process lock until it is dropped,
@@ -167,11 +178,40 @@ impl QuickSaveCoordinator {
 		}
 	}
 
-	/// Wait for `ticket`'s save, stop its test server, and stage the copy.
+	/// Wait for `ticket`'s save, stage the copy, release the cross-session lock,
+	/// and wait for the test the save launched to end itself.
 	pub(crate) fn finish(&self, ticket: QuickSaveTicket) -> Result<PathBuf> {
-		let result = self.complete(&ticket);
-		self.clear(&ticket.token);
-		result
+		let token = ticket.token.clone();
+		let completed = self.complete(&ticket);
+		// The staged copy is private, so another session may quick-save now.
+		drop(ticket);
+		if let Ok((_, since)) = &completed {
+			self.await_test_end(*since);
+		}
+		self.clear(&token);
+		completed.map(|(staged, _)| staged)
+	}
+
+	/// Wait, bounded, for the quick-save test started at `since` to end itself.
+	fn await_test_end(&self, since: SystemTime) {
+		let deadline = Instant::now() + TEST_END_TIMEOUT;
+		loop {
+			match (self.host.test_sessions)(since) {
+				Ok(0) => return,
+				Ok(running) if Instant::now() >= deadline => {
+					crate::carbon_warn!(
+						"{running} Studio quick-save test process(es) are still running after {} seconds; leaving them to Studio",
+						TEST_END_TIMEOUT.as_secs()
+					);
+					return;
+				}
+				Ok(_) => thread::sleep(TEST_END_POLL_INTERVAL),
+				Err(error) => {
+					crate::carbon_warn!("Could not watch the Studio quick-save test end: {error:#}");
+					return;
+				}
+			}
+		}
 	}
 
 	/// Release a ticket whose request never reached Studio.
@@ -179,7 +219,9 @@ impl QuickSaveCoordinator {
 		self.clear(&ticket.token);
 	}
 
-	fn complete(&self, ticket: &QuickSaveTicket) -> Result<PathBuf> {
+	/// Wait for `ticket`'s save and stage a private copy, returning it and the
+	/// earliest start time of the test session the save launched.
+	fn complete(&self, ticket: &QuickSaveTicket) -> Result<(PathBuf, SystemTime)> {
 		let deadline = Instant::now() + QUICK_SAVE_TIMEOUT;
 		let saved = wait_for_quick_save(
 			ticket.baseline,
@@ -188,19 +230,11 @@ impl QuickSaveCoordinator {
 			|| Instant::now() >= deadline,
 			thread::sleep,
 		)?;
-		// Stop the test before staging: the save is complete, and nothing in the
-		// test session is needed. Studio's plugin backstop ends it if this fails.
 		let since = saved
 			.modified
 			.checked_sub(TEST_SERVER_START_MARGIN)
 			.unwrap_or(SystemTime::UNIX_EPOCH);
-		match (self.host.reaper)(since) {
-			Ok(stopped) => log::debug!("Stopped {stopped} Studio quick-save test process(es)"),
-			Err(error) => crate::carbon_warn!(
-				"Could not stop the Studio quick-save test server; the Carbon plugin will end it: {error:#}"
-			),
-		}
-		stage(&self.host.quick_save_file, &self.staging_dir, saved)
+		Ok((stage(&self.host.quick_save_file, &self.staging_dir, saved)?, since))
 	}
 
 	fn failure(&self, token: &str) -> Option<String> {
@@ -474,24 +508,24 @@ mod tests {
 		);
 	}
 
-	fn host(directory: &Path, reaper: TestSessionReaper) -> StudioQuickSaveHost {
+	fn host(directory: &Path, test_sessions: TestSessionWatch) -> StudioQuickSaveHost {
 		StudioQuickSaveHost {
 			quick_save_file: directory.join("server.rbxl"),
 			lock_file: directory.join("quick-save.lock"),
-			reaper,
+			test_sessions,
 		}
 	}
 
 	#[test]
-	fn completed_quick_save_stops_the_test_server_and_stages_a_private_copy() {
+	fn completed_quick_save_stages_a_private_copy_and_watches_its_test() {
 		let directory = tempfile::tempdir().unwrap();
-		let reaped = Arc::new(Mutex::new(Vec::new()));
-		let calls = Arc::clone(&reaped);
+		let watched = Arc::new(Mutex::new(Vec::new()));
+		let calls = Arc::clone(&watched);
 		let coordinator = QuickSaveCoordinator::new(host(
 			directory.path(),
 			Arc::new(move |since| {
 				calls.lock().unwrap().push(since);
-				Ok(1)
+				Ok(0)
 			}),
 		))
 		.unwrap();
@@ -503,7 +537,7 @@ mod tests {
 			"one quick save at a time per session"
 		);
 		fs::write(directory.path().join("server.rbxl"), b"current edit DataModel").unwrap();
-		let staged = coordinator.complete(&ticket).unwrap();
+		let (staged, since) = coordinator.complete(&ticket).unwrap();
 
 		assert_eq!(fs::read(&staged).unwrap(), b"current edit DataModel");
 		assert!(staged.starts_with(coordinator.staging_dir()));
@@ -512,10 +546,18 @@ mod tests {
 			.unwrap()
 			.modified()
 			.unwrap();
-		assert_eq!(*reaped.lock().unwrap(), [modified - TEST_SERVER_START_MARGIN]);
+		assert_eq!(since, modified - TEST_SERVER_START_MARGIN);
+		assert!(
+			watched.lock().unwrap().is_empty(),
+			"completing alone does not watch the test"
+		);
+		let token = ticket.token.clone();
+		drop(ticket);
+		coordinator.await_test_end(since);
+		assert_eq!(*watched.lock().unwrap(), [since]);
+		coordinator.clear(&token);
 
 		let staging_dir = coordinator.staging_dir().to_owned();
-		drop(ticket);
 		drop(coordinator);
 		assert!(
 			!staging_dir.exists(),
@@ -523,11 +565,50 @@ mod tests {
 		);
 	}
 
+	/// A quick-save test server and client sign in during their first seconds,
+	/// and stopping one mid sign-in can revoke the credential every Studio on
+	/// the host shares. Carbon never stops them: the test ends itself, and the
+	/// coordinator waits for that after freeing the cross-session lock.
+	#[test]
+	fn a_quick_save_lets_its_test_end_by_itself_after_releasing_the_lock() {
+		let directory = tempfile::tempdir().unwrap();
+		let lock_file = directory.path().join("quick-save.lock");
+		let polls = Arc::new(Mutex::new(Vec::new()));
+		let seen = Arc::clone(&polls);
+		let coordinator = QuickSaveCoordinator::new(host(
+			directory.path(),
+			Arc::new(move |since| {
+				let lock_free = acquire_lock(&lock_file, Duration::ZERO).is_ok();
+				let mut seen = seen.lock().unwrap();
+				seen.push((since, lock_free));
+				Ok(usize::from(seen.len() < 3))
+			}),
+		))
+		.unwrap();
+		fs::write(directory.path().join("server.rbxl"), b"previous save").unwrap();
+
+		let ticket = coordinator.arm(7).unwrap().unwrap();
+		fs::write(directory.path().join("server.rbxl"), b"current edit DataModel").unwrap();
+		let staged = coordinator.finish(ticket).unwrap();
+
+		assert_eq!(fs::read(&staged).unwrap(), b"current edit DataModel");
+		let polls = polls.lock().unwrap();
+		assert_eq!(
+			polls.len(),
+			3,
+			"the coordinator waits until the test has ended by itself"
+		);
+		assert!(
+			polls.iter().all(|(_, lock_free)| *lock_free),
+			"another session may quick-save while this test winds down"
+		);
+	}
+
 	#[test]
 	fn plugin_failure_reports_only_reach_the_matching_request() {
 		let directory = tempfile::tempdir().unwrap();
-		let reaped = Arc::new(AtomicUsize::new(0));
-		let calls = Arc::clone(&reaped);
+		let watched = Arc::new(AtomicUsize::new(0));
+		let calls = Arc::clone(&watched);
 		let coordinator = QuickSaveCoordinator::new(host(
 			directory.path(),
 			Arc::new(move |_| {
@@ -545,16 +626,16 @@ mod tests {
 		coordinator
 			.report_failure(7, &ticket.token, "Studio is running a test session".to_owned())
 			.unwrap();
-		let error = coordinator.complete(&ticket).unwrap_err();
+		let error = coordinator.complete(&ticket).map(|_| ()).unwrap_err();
 
 		assert!(
 			format!("{error:#}").contains("Studio is running a test session"),
 			"{error:#}"
 		);
 		assert_eq!(
-			reaped.load(Ordering::SeqCst),
+			watched.load(Ordering::SeqCst),
 			0,
-			"no test started, so nothing is stopped"
+			"no test started, so there is nothing to watch"
 		);
 	}
 

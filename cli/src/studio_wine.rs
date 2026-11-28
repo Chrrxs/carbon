@@ -24,7 +24,7 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use crate::{studio_credentials::OnLockTimeout, wine_credentials::CredentialLocks};
+use crate::wine_credentials::CredentialLocks;
 
 pub(crate) const LAUNCHER_ENV: &str = "ROBLOX_STUDIO_WINE_LAUNCHER";
 const PREFIX_ENV: &str = "WINEPREFIX";
@@ -637,7 +637,7 @@ impl OwnedStudio {
 	/// Stop exactly this Studio, then reap it.
 	pub(crate) fn stop(self) -> Result<()> {
 		let host = WineHost::current()?;
-		let locks = CredentialLocks::through(host.map(|host| host.launcher.as_path()), OnLockTimeout::StopAnyway);
+		let locks = CredentialLocks::through(host.map(|host| host.launcher.as_path()));
 		self.stop_with(ProcFs::system(), &locks)
 	}
 
@@ -710,7 +710,7 @@ fn await_studio_exec(proc: &ProcFs, child: &mut Child, exec_timeout: Duration) -
 /// this stop, so it proceeds even past a Studio stuck holding them.
 pub(crate) fn terminate(process_id: u32, creation_filetime: u64) -> Result<()> {
 	let host = WineHost::current()?;
-	let locks = CredentialLocks::through(host.map(|host| host.launcher.as_path()), OnLockTimeout::StopAnyway);
+	let locks = CredentialLocks::through(host.map(|host| host.launcher.as_path()));
 	terminate_with(ProcFs::system(), process_id, creation_filetime, &locks)
 }
 
@@ -775,60 +775,31 @@ fn is_quick_save_test_session(command_line: &[u8], place_file_name: &str) -> boo
 	test_task && arguments.iter().any(|argument| argument.contains(&place))
 }
 
-/// Stop the Studio test server and clients a quick save of `place_file_name`
-/// started at or after `since_filetime`. Wine detaches child processes from
-/// their Linux parent, so the task and launch place identify the session.
-/// The sessions are stopped under one hold of Studio's sign-in locks; while a
-/// stuck Studio keeps them, nothing is stopped and the Carbon plugin's backstop
-/// ends the test gracefully instead.
-pub(crate) fn stop_quick_save_test_sessions(place_file_name: &str, since_filetime: u64) -> Result<usize> {
-	let host = WineHost::current()?;
-	let locks = CredentialLocks::through(host.map(|host| host.launcher.as_path()), OnLockTimeout::Refuse);
-	stop_quick_save_test_sessions_with(ProcFs::system(), place_file_name, since_filetime, &locks)
+/// Count the Studio test server and clients a quick save of `place_file_name`
+/// started at or after `since_filetime` that are still running. Wine detaches
+/// child processes from their Linux parent, so the task and launch place
+/// identify the session. Nothing is stopped: the test ends itself.
+pub(crate) fn count_quick_save_test_sessions(place_file_name: &str, since_filetime: u64) -> Result<usize> {
+	count_quick_save_test_sessions_with(ProcFs::system(), place_file_name, since_filetime)
 }
 
-fn stop_quick_save_test_sessions_with(
-	proc: &ProcFs,
-	place_file_name: &str,
-	since_filetime: u64,
-	locks: &CredentialLocks,
-) -> Result<usize> {
-	let mut sessions = Vec::new();
+fn count_quick_save_test_sessions_with(proc: &ProcFs, place_file_name: &str, since_filetime: u64) -> Result<usize> {
+	let mut running = 0;
 	for process_id in proc.studio_processes()? {
 		let Some(identity) = proc.identity(process_id)? else {
 			continue;
 		};
-		if identity.creation_filetime.saturating_add(START_TIME_TOLERANCE) < since_filetime {
+		if identity.exited() || identity.creation_filetime.saturating_add(START_TIME_TOLERANCE) < since_filetime {
 			continue;
 		}
 		let Some(command_line) = proc.read_process_file(process_id, "cmdline")? else {
 			continue;
 		};
-		if !is_quick_save_test_session(&command_line, place_file_name) {
-			continue;
+		if is_quick_save_test_session(&command_line, place_file_name) {
+			running += 1;
 		}
-		let Some(pidfd) = PidFd::open(process_id)? else {
-			continue;
-		};
-		// The pidfd pins the process, so this identity check stays exact.
-		if !proc
-			.identity(process_id)?
-			.is_some_and(|current| current.matches(identity.creation_filetime))
-		{
-			continue;
-		}
-		sessions.push((process_id, pidfd));
 	}
-	let Some((first, _)) = sessions.first() else {
-		return Ok(0);
-	};
-	let environ = proc.read_process_file(*first, "environ")?;
-	locks.hold_while(environ.as_deref(), || {
-		for (process_id, pidfd) in &sessions {
-			stop_process(pidfd, *process_id)?;
-		}
-		Ok(sessions.len())
-	})
+	Ok(running)
 }
 
 #[cfg(test)]
@@ -1203,7 +1174,6 @@ mod tests {
 	const UNGUARDED: CredentialLocks<'static> = CredentialLocks {
 		launcher: None,
 		helper: None,
-		on_timeout: OnLockTimeout::StopAnyway,
 	};
 
 	/// Spawn a harmless `sleep` whose argv[0] matches the test Studio name.
@@ -1305,7 +1275,6 @@ mod tests {
 		let locks = CredentialLocks {
 			launcher: Some(Path::new("/bin/bash")),
 			helper: Some(&helper),
-			on_timeout: OnLockTimeout::StopAnyway,
 		};
 
 		terminate_with(&proc, child.id(), identity.creation_filetime, &locks).unwrap();
@@ -1315,31 +1284,6 @@ mod tests {
 			fs::read_to_string(log).unwrap(),
 			format!("held {} alive\nreleased gone\n", prefix.display())
 		);
-	}
-
-	#[test]
-	fn quick_save_reaper_leaves_sessions_running_while_studio_keeps_its_sign_in_locks() {
-		let directory = tempfile::tempdir().unwrap();
-		let proc = ProcFs::new("/proc", TEST_STUDIO);
-		let place = format!("carbon-serve-{}.rbxl", uuid::Uuid::new_v4().simple());
-		let (mut session, identity) = test_session(&proc, &format!("/tmp/{place}"));
-		let (helper, _) = lock_helper(directory.path(), session.id(), "timeout");
-		let locks = CredentialLocks {
-			launcher: Some(Path::new("/bin/bash")),
-			helper: Some(&helper),
-			on_timeout: OnLockTimeout::Refuse,
-		};
-
-		let error = stop_quick_save_test_sessions_with(&proc, &place, identity.creation_filetime, &locks).unwrap_err();
-
-		assert!(format!("{error:#}").contains("sign-in lock"), "{error:#}");
-		assert_eq!(
-			session.try_wait().unwrap(),
-			None,
-			"the session is left for the plugin to end"
-		);
-		session.kill().unwrap();
-		session.wait().unwrap();
 	}
 
 	#[test]
@@ -1498,23 +1442,26 @@ mod tests {
 	}
 
 	#[test]
-	fn quick_save_reaper_stops_only_new_sessions_for_the_served_place() {
+	fn quick_save_watch_counts_only_new_sessions_for_the_served_place_and_stops_none() {
 		let proc = ProcFs::new("/proc", TEST_STUDIO);
 		let place = format!("carbon-serve-{}.rbxl", uuid::Uuid::new_v4().simple());
 		let (mut other_place, _) = test_session(&proc, "/tmp/carbon-serve-other.rbxl");
 		let (mut session, identity) = test_session(&proc, &format!("/tmp/{place}"));
 
 		let future = identity.creation_filetime + 10 * FILETIME_TICKS_PER_SECOND;
+		assert_eq!(count_quick_save_test_sessions_with(&proc, &place, future).unwrap(), 0);
 		assert_eq!(
-			stop_quick_save_test_sessions_with(&proc, &place, future, &UNGUARDED).unwrap(),
+			count_quick_save_test_sessions_with(&proc, &place, identity.creation_filetime).unwrap(),
+			1
+		);
+		assert_eq!(session.try_wait().unwrap(), None, "counting never stops a session");
+
+		session.kill().unwrap();
+		session.wait().unwrap();
+		assert_eq!(
+			count_quick_save_test_sessions_with(&proc, &place, identity.creation_filetime).unwrap(),
 			0
 		);
-		assert_eq!(session.try_wait().unwrap(), None);
-
-		let stopped =
-			stop_quick_save_test_sessions_with(&proc, &place, identity.creation_filetime, &UNGUARDED).unwrap();
-		assert_eq!(stopped, 1);
-		assert!(session.wait().unwrap().code().is_none());
 		assert_eq!(other_place.try_wait().unwrap(), None);
 		other_place.kill().unwrap();
 		other_place.wait().unwrap();

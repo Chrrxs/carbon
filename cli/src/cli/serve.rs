@@ -282,8 +282,8 @@ fn persist_served_studio_domain(project_path: &Path, cleanup_paths: &ServeCleanu
 	project::persist_studio_domain(&policy).context("failed to prune mapping barriers before serve startup")
 }
 
-/// Quick saves need the exact managed Studio process so Carbon can stop the
-/// local test server Studio starts after writing the save.
+/// Quick saves need the exact managed Studio process so Carbon can watch the
+/// local test server Studio starts after writing the save end by itself.
 fn studio_quick_save_host(
 	managed_studio: &studio::ManagedStudio,
 	build_path: &Path,
@@ -299,7 +299,7 @@ fn studio_quick_save_host(
 	Ok(quick_save::StudioQuickSaveHost {
 		quick_save_file,
 		lock_file,
-		reaper: Arc::new(move |since| studio::stop_quick_save_test_sessions(&process, &place_file_name, since)),
+		test_sessions: Arc::new(move |since| studio::count_quick_save_test_sessions(&process, &place_file_name, since)),
 	})
 }
 

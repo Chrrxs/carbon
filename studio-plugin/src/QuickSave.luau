@@ -2,8 +2,10 @@
 
 -- Studio's Start Server action writes the complete edit DataModel with Studio's
 -- own place saver before it launches a local test server. Carbon starts that
--- test to capture the place on demand. The serve process stops the test server
--- once the save exists; a capture test that still starts ends itself here.
+-- test to capture the place on demand, then the test ends itself here. Nothing
+-- stops it from outside: its server and client sign in during their first
+-- seconds, and a Studio process stopped mid sign-in can revoke the credential
+-- every Studio on the host shares, signing them all out.
 
 local QuickSave = {}
 
@@ -93,14 +95,44 @@ function QuickSave.trigger(
 	return true
 end
 
+-- How long a capture test server waits for its test client to join before it
+-- ends the test anyway.
+QuickSave.CLIENT_JOIN_TIMEOUT = 60
+local CLIENT_JOIN_POLL = 0.1
+
+export type EndOptions = {
+	-- The test server's Players service; its first player means the test client
+	-- has signed in and joined.
+	players: any?,
+	wait: ((seconds: number) -> ())?,
+	clock: (() -> number)?,
+}
+
+local function playerCount(players: any): number
+	local readable, count = pcall(function()
+		return #players:GetPlayers()
+	end)
+	return if readable then count else 0
+end
+
 -- Called in a local test server: end the test when Carbon started it only for
--- its save. Returns whether this was a Carbon quick-save test.
-function QuickSave.endCaptureTest(studioTestService: any): boolean
+-- its save, once the test client has joined, so neither process is stopped
+-- while it signs in. Returns whether this was a Carbon quick-save test.
+function QuickSave.endCaptureTest(studioTestService: any, options: EndOptions?): boolean
 	local readable, args = pcall(function()
 		return studioTestService:GetTestArgs()
 	end)
 	if not readable or not QuickSave.isCaptureTest(args) then
 		return false
+	end
+	local resolved: EndOptions = options or {}
+	if resolved.players ~= nil then
+		local wait = resolved.wait or task.wait
+		local clock = resolved.clock or os.clock
+		local deadline = clock() + QuickSave.CLIENT_JOIN_TIMEOUT
+		while playerCount(resolved.players) == 0 and clock() < deadline do
+			wait(CLIENT_JOIN_POLL)
+		end
 	end
 	pcall(function()
 		studioTestService:EndTest(QuickSave.END_RESULT)

@@ -9,8 +9,8 @@ if RunService:IsRunning() then
 		local StudioTestService = RuntimeServices.get("StudioTestService")
 		task.spawn(function()
 			-- A local test server started for a Carbon quick save has no further
-			-- use; the edit Studio's save already exists.
-			if QuickSave.endCaptureTest(StudioTestService) then
+			-- use once the edit Studio's save exists; it ends after its client joins.
+			if QuickSave.endCaptureTest(StudioTestService, { players = RuntimeServices.get("Players") }) then
 				return
 			end
 			-- Any other playtest of a served place ends when Carbon needs a quick save.

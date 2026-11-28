@@ -1737,10 +1737,12 @@ if ($process.StartTime.ToUniversalTime().ToFileTimeUtc() -ne {creation_filetime}
 	)
 }
 
-/// Stop the local test server, and any test clients it started, that Studio
-/// launched for a quick save of `studio`. Only processes created at or after
-/// `since` are considered, so an earlier user-started test is left running.
-pub(crate) fn stop_quick_save_test_sessions(
+/// Count the local test server, and any test clients it started, that Studio
+/// launched for a quick save of `studio` and that are still running. Only
+/// processes created at or after `since` count, so an earlier user-started test
+/// is ignored. Nothing is stopped: a test process stopped while it signs in can
+/// revoke the credential every Studio on the host shares.
+pub(crate) fn count_quick_save_test_sessions(
 	studio: &StudioProcessIdentity,
 	place_file_name: &str,
 	since: std::time::SystemTime,
@@ -1750,7 +1752,7 @@ pub(crate) fn stop_quick_save_test_sessions(
 	if wine_host()?.is_some() {
 		// Wine detaches child processes from their Linux parent, so the test
 		// session is identified by its task and the served place it launched from.
-		return crate::studio_wine::stop_quick_save_test_sessions(place_file_name, since_filetime);
+		return crate::studio_wine::count_quick_save_test_sessions(place_file_name, since_filetime);
 	}
 	#[cfg(any(target_os = "linux", target_os = "windows"))]
 	{
@@ -1759,26 +1761,26 @@ pub(crate) fn stop_quick_save_test_sessions(
 		let output = powershell_command()?
 			.args(["-NoProfile", "-NonInteractive", "-Command", &script])
 			.output()
-			.context("failed to stop the Studio quick-save test server")?;
+			.context("failed to list the Studio quick-save test processes")?;
 		ensure!(
 			output.status.success(),
-			"the Studio quick-save test server did not stop cleanly: {}",
+			"listing the Studio quick-save test processes failed: {}",
 			String::from_utf8_lossy(&output.stderr).trim()
 		);
-		let stopped = String::from_utf8_lossy(&output.stdout);
-		let stopped = stopped.trim();
-		return if stopped.is_empty() {
+		let running = String::from_utf8_lossy(&output.stdout);
+		let running = running.trim();
+		return if running.is_empty() {
 			Ok(0)
 		} else {
-			stopped
+			running
 				.parse()
-				.with_context(|| format!("unexpected quick-save test server stop report: {stopped}"))
+				.with_context(|| format!("unexpected quick-save test process count: {running}"))
 		};
 	}
 	#[allow(unreachable_code)]
 	{
 		let _ = (studio, place_file_name, since_filetime);
-		anyhow::bail!("stopping Studio quick-save test sessions is unsupported on this platform")
+		anyhow::bail!("watching Studio quick-save test sessions is unsupported on this platform")
 	}
 }
 
@@ -1791,12 +1793,9 @@ fn quick_save_test_session_script(studio: &StudioProcessIdentity, since_filetime
 		.unwrap_or(&studio.studio_executable);
 	let encoded_name = BASE64_STANDARD.encode(executable_name.as_bytes());
 	let process_id = studio.process_id;
-	// The test server signs in during its first second. Its sessions are found
-	// and stopped while Studio's credential locks are held, so none of them dies
-	// mid-rotation; if a stuck Studio keeps the locks, the Carbon plugin's
-	// backstop ends the test gracefully instead.
-	let stop = format!(
+	format!(
 		r#"
+{validation}
 $name = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded_name}'))
 $since = [DateTime]::FromFileTimeUtc({since_filetime})
 function Get-CarbonTestSession([uint32]$parent, [string]$task) {{
@@ -1807,28 +1806,13 @@ function Get-CarbonTestSession([uint32]$parent, [string]$task) {{
 		$_.CreationDate.ToUniversalTime() -ge $since
 	}})
 }}
-$targets = @()
+$running = 0
 foreach ($server in Get-CarbonTestSession {process_id} 'StartServer') {{
-	$targets += $server
-	$targets += Get-CarbonTestSession $server.ProcessId 'StartClient'
+	$running += 1 + (Get-CarbonTestSession $server.ProcessId 'StartClient').Count
 }}
-$stopped = @()
-foreach ($target in $targets) {{
-	$process = Get-Process -Id $target.ProcessId -ErrorAction SilentlyContinue
-	if ($null -eq $process) {{ continue }}
-	Stop-Process -InputObject $process -Force -ErrorAction SilentlyContinue
-	$stopped += $process
-}}
-foreach ($process in $stopped) {{
-	$null = $process.WaitForExit(15000)
-}}
-Write-Output $targets.Count
-"#
-	);
-	format!(
-		"{}\n{}",
-		validate_process_script(process_id, &studio.studio_executable, studio.creation_filetime),
-		crate::studio_credentials::guarded(&stop, crate::studio_credentials::OnLockTimeout::Refuse)
+Write-Output $running
+"#,
+		validation = validate_process_script(process_id, &studio.studio_executable, studio.creation_filetime)
 	)
 }
 
@@ -1841,7 +1825,7 @@ fn terminate_process_script(process_id: u32, executable: &str, creation_filetime
 		"{}\nStop-Process -Id {process_id} -Force -ErrorAction Stop\n$null = $process.WaitForExit(15000)\n",
 		validate_process_script(process_id, executable, creation_filetime)
 	);
-	crate::studio_credentials::guarded(&stop, crate::studio_credentials::OnLockTimeout::StopAnyway)
+	crate::studio_credentials::guarded(&stop)
 }
 
 fn terminate_process(process_id: u32, executable: &str, creation_filetime: u64) -> Result<()> {
@@ -2979,7 +2963,7 @@ mod tests {
 
 	#[cfg(any(target_os = "linux", target_os = "windows"))]
 	#[test]
-	fn quick_save_test_sessions_stop_only_while_holding_studio_credential_locks() {
+	fn quick_save_test_sessions_are_only_counted_never_stopped() {
 		let studio = StudioProcessIdentity {
 			process_id: 47_312,
 			studio_executable: r"C:\Roblox\RobloxStudioBeta.exe".to_owned(),
@@ -2987,23 +2971,16 @@ mod tests {
 		};
 		let script = quick_save_test_session_script(&studio, 133_700_000_000);
 
-		// A test server signs in within its first second, rotating the shared
-		// sign-in credential. Stopping it mid-rotation revokes the credential
-		// for every Studio on the host, so the stop waits for Studio's own locks.
-		let stop = script.find("Stop-Process").expect("the reaper stops the test session");
-		for name in [
-			"www.roblox.com-RefreshingAccessTokenMutex-Studio",
-			"www.roblox.com-oauth2RefreshToken-Studio",
-		] {
-			let lock = script
-				.find(name)
-				.unwrap_or_else(|| panic!("the reaper must hold {name}"));
-			assert!(lock < stop, "{name} must be held before any test process stops");
+		// A test server or client stopped while it signs in can revoke the
+		// credential every Studio shares; the test ends itself instead.
+		for stop in ["Stop-Process", "Kill(", "taskkill"] {
+			assert!(
+				!script.contains(stop),
+				"the quick-save watch must not stop anything ({stop})"
+			);
 		}
-		assert!(
-			script[stop..].contains("WaitForExit"),
-			"a stopped process must be gone before the credential locks are released"
-		);
+		assert!(script.contains("'StartServer'") && script.contains("'StartClient'"));
+		assert!(script.contains("Write-Output $running"));
 	}
 
 	#[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -3057,10 +3034,6 @@ mod tests {
 			);
 		}
 		assert!(script[stop..].contains("WaitForExit"));
-		assert!(
-			script.contains("-StopAnyway $true"),
-			"a requested stop may not be refused"
-		);
 	}
 
 	#[cfg(any(target_os = "linux", target_os = "windows"))]

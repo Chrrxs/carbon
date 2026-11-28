@@ -1159,11 +1159,8 @@ exit 0
 /// credential locks: a Studio may sign in while it writes the dump.
 #[cfg(target_os = "linux")]
 fn full_api_powershell() -> String {
-	use crate::studio_credentials::{guard_call, guard_function, OnLockTimeout};
-	let stop = guard_call(
-		"taskkill.exe /F /T /PID $process.Id *> $null\n$null = $process.WaitForExit(15000)",
-		OnLockTimeout::StopAnyway,
-	);
+	use crate::studio_credentials::{guard_call, guard_function};
+	let stop = guard_call("taskkill.exe /F /T /PID $process.Id *> $null\n$null = $process.WaitForExit(15000)");
 	format!(
 		"{}\n{}",
 		guard_function(),

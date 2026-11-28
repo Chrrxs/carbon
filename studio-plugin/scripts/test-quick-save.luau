@@ -175,10 +175,63 @@ for _, args in { nil, "", "carbon-quick-save:", "LobbySpawnTest", { "carbon-quic
 	assert(#userServer.ended == 0, "a user-started test must never be ended")
 end
 
+-- The capture test ends only after its client has joined: the client signs in
+-- before it joins, and ending the test earlier would stop it mid sign-in.
+local joining = newStudioTestService(false)
+joining.testArgs = "carbon-quick-save:token-2"
+local players = { count = 0 }
+function players:GetPlayers()
+	local list = {}
+	for index = 1, self.count do
+		list[index] = index
+	end
+	return list
+end
+local now = 0
+local waits = 0
+assert(QuickSave.endCaptureTest(joining, {
+	players = players,
+	clock = function()
+		return now
+	end,
+	wait = function(seconds)
+		waits += 1
+		assert(#joining.ended == 0, "the test must not end before its client joined")
+		now += seconds
+		if waits == 3 then
+			players.count = 1
+		end
+	end,
+}))
+assert(waits == 3, "the capture test waits until its client has joined")
+assert(joining.ended[1] == QuickSave.END_RESULT, "the capture test ends once its client joined")
+
+-- A client that never joins does not keep the test running forever.
+local lonely = newStudioTestService(false)
+lonely.testArgs = "carbon-quick-save:token-3"
+local lonelyNow = 0
+assert(QuickSave.endCaptureTest(lonely, {
+	players = {
+		GetPlayers = function()
+			return {}
+		end,
+	},
+	clock = function()
+		return lonelyNow
+	end,
+	wait = function(seconds)
+		lonelyNow += seconds
+	end,
+}))
+assert(lonelyNow >= QuickSave.CLIENT_JOIN_TIMEOUT, "the wait for a client is bounded")
+assert(lonely.ended[1] == QuickSave.END_RESULT, "a capture test without a client still ends")
+
 local unavailable = newStudioTestService(false)
 function unavailable:GetTestArgs()
 	error("GetTestArgs is unavailable outside a test session", 0)
 end
 assert(not QuickSave.endCaptureTest(unavailable), "missing test arguments are not a Carbon test")
 
-print("PASS: Studio quick saves stop a running playtest first and end only Carbon's test server")
+print(
+	"PASS: Studio quick saves stop a running playtest first and end only Carbon's test server, after its client joins"
+)

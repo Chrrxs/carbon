@@ -280,11 +280,15 @@ for a quick save instead. The plugin calls
 `StudioTestService:ExecuteMultiplayerTestAsync`. Before Studio launches the
 local test server, its Start Server action writes the complete edit DataModel
 to `%LOCALAPPDATA%\Roblox\server.rbxl` with Studio's own place serializer, the
-same bytes an auto-recovery file would contain. Carbon waits for that file,
-stops the test server and any test clients the exact managed Studio started
-for it, and stages a private copy for the same verification and commit path.
-A test server Carbon could not stop ends itself through the Carbon plugin. A
-quick save normally completes within a second or two.
+same bytes an auto-recovery file would contain. Carbon waits for that file and
+stages a private copy for the same verification and commit path, which
+normally takes a second or two. Carbon never stops the test itself: its server
+and client sign in during their first seconds, and a Studio process stopped mid
+sign-in can revoke the sign-in every Studio on the host shares, signing them
+all out. The Carbon plugin in the test server ends the test once its client
+has joined (or after a minute), and Carbon waits for that before it closes
+Studio or starts the next quick save. Stopping a Studio Carbon manages holds
+Studio's own sign-in locks so no Studio dies halfway through a token refresh.
 
 Quick saves need a managed `serve` session. Every Studio on a host writes the
 same `server.rbxl`, so Carbon serializes quick saves across sessions with

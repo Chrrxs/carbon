@@ -20,9 +20,9 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 
-use crate::studio_credentials::{OnLockTimeout, CREDENTIAL_LOCKS, CREDENTIAL_LOCK_TIMEOUT};
+use crate::studio_credentials::{CREDENTIAL_LOCKS, CREDENTIAL_LOCK_TIMEOUT};
 
 const HELPER: &[u8] = include_bytes!("../native/studio-credential-lock.exe");
 /// The helper exits after holding this long, releasing the locks as abandoned.
@@ -40,21 +40,17 @@ pub(crate) struct CredentialLocks<'a> {
 	pub(crate) launcher: Option<&'a Path>,
 	/// Replaces the embedded helper.
 	pub(crate) helper: Option<&'a Path>,
-	pub(crate) on_timeout: OnLockTimeout,
 }
 
 impl<'a> CredentialLocks<'a> {
-	pub(crate) fn through(launcher: Option<&'a Path>, on_timeout: OnLockTimeout) -> Self {
-		Self {
-			launcher,
-			helper: None,
-			on_timeout,
-		}
+	pub(crate) fn through(launcher: Option<&'a Path>) -> Self {
+		Self { launcher, helper: None }
 	}
 
 	/// Run `stop` while holding the locks in the prefix that `environ`, the
 	/// stopped Studio's `/proc/<pid>/environ`, selects. `stop` must wait until
-	/// what it stops has exited.
+	/// what it stops has exited. The user asked for the stop, so it proceeds,
+	/// with a warning, when the locks cannot be taken.
 	pub(crate) fn hold_while<T>(&self, environ: Option<&[u8]>, stop: impl FnOnce() -> Result<T>) -> Result<T> {
 		let Some(launcher) = self.launcher else {
 			crate::carbon_warn!("No Wine launcher is configured to take Studio's sign-in locks; stopping anyway");
@@ -79,13 +75,8 @@ impl<'a> CredentialLocks<'a> {
 			),
 			Hold::Unavailable(reason) => format!("could not take Studio's sign-in locks ({reason})"),
 		};
-		match self.on_timeout {
-			OnLockTimeout::Refuse => bail!("{reason}; stopping nothing so its credential survives"),
-			OnLockTimeout::StopAnyway => {
-				crate::carbon_warn!("{reason}; stopping anyway");
-				stop()
-			}
-		}
+		crate::carbon_warn!("{reason}; stopping anyway");
+		stop()
 	}
 }
 
@@ -222,26 +213,17 @@ mod tests {
 		assert!(prefix_environment(None).is_empty());
 	}
 
-	/// A launcher that cannot run the helper must not block a requested stop,
-	/// and must block one that has a graceful fallback.
+	/// A launcher that cannot run the helper must not block a requested stop.
 	#[test]
-	fn an_unavailable_helper_refuses_or_proceeds_by_policy() {
+	fn an_unavailable_helper_still_lets_the_stop_proceed() {
 		let directory = tempfile::tempdir().unwrap();
 		let helper = directory.path().join("helper.sh");
 		fs::write(&helper, "exit 3\n").unwrap();
-		let bash = Path::new("/bin/bash");
-		let refuse = CredentialLocks {
-			launcher: Some(bash),
+		let locks = CredentialLocks {
+			launcher: Some(Path::new("/bin/bash")),
 			helper: Some(&helper),
-			on_timeout: OnLockTimeout::Refuse,
 		};
-		let error = refuse.hold_while(None, || Ok(())).unwrap_err();
-		assert!(format!("{error:#}").contains("stopping nothing"), "{error:#}");
-		let proceed = CredentialLocks {
-			on_timeout: OnLockTimeout::StopAnyway,
-			..refuse
-		};
-		assert_eq!(proceed.hold_while(None, || Ok(7)).unwrap(), 7);
+		assert_eq!(locks.hold_while(None, || Ok(7)).unwrap(), 7);
 	}
 
 	/// Under WSL, Windows interop runs the real helper against the host's own
