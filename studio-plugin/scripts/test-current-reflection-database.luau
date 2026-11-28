@@ -59,7 +59,6 @@ local materializedTypes = {
 }
 for _, pair in
 	{
-		{ "Chat", "LoadDefaultChat" },
 		{ "HttpService", "HttpEnabled" },
 		{ "MeshPart", "HasJointOffset" },
 		{ "MeshPart", "HasSkinnedMesh" },
@@ -87,15 +86,22 @@ do
 	)
 end
 
--- Studio 0.741 opened these persistent Lighting settings to plugin writes
--- (Write security None behind the PluginOrOpenCloud capability), so they now
--- synchronize as ordinary writable properties instead of being materialized.
-for _, propertyName in { "LightingStyle", "PrioritizeLightingQuality" } do
-	local property = database.Classes.Lighting.Properties[propertyName]
-	assert(property.Scriptability == "ReadWrite", `Lighting.{propertyName} must be writable by plugins`)
+-- Studio opened these persistent settings to plugin writes (Write security
+-- None behind the PluginOrOpenCloud capability): Lighting's in 0.741 and
+-- Chat.LoadDefaultChat in 0.748. They now synchronize as ordinary writable
+-- properties instead of being materialized.
+for _, pair in
+	{
+		{ "Chat", "LoadDefaultChat" },
+		{ "Lighting", "LightingStyle" },
+		{ "Lighting", "PrioritizeLightingQuality" },
+	}
+do
+	local property = database.Classes[pair[1]].Properties[pair[2]]
+	assert(property.Scriptability == "ReadWrite", `{pair[1]}.{pair[2]} must be writable by plugins`)
 	assert(
-		table.find(ProtectedProperties.forClass(database, "Lighting"), propertyName) == nil,
-		`Lighting.{propertyName} must synchronize as a writable property`
+		table.find(ProtectedProperties.forClass(database, pair[1]), pair[2]) == nil,
+		`{pair[1]}.{pair[2]} must synchronize as a writable property`
 	)
 end
 
