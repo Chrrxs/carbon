@@ -70,7 +70,6 @@ actix-web = { version = "4.13.0", default-features = false, features = [
     "compress-brotli",
     "compress-gzip",
     "compress-zstd",
-    "cookies",
     "macros",
     "unicode",
     "ws",
