@@ -25,6 +25,8 @@ pub mod sessions;
 pub mod source;
 mod source_wire;
 pub mod studio;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) mod studio_credentials;
 pub(crate) mod studio_desktop;
 pub(crate) mod studio_plugin;
 #[cfg(target_os = "linux")]

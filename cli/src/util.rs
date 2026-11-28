@@ -1149,11 +1149,27 @@ try {
     }
 } finally {
     if ($null -ne $process) {
-        taskkill.exe /F /T /PID $process.Id *> $null
+        CARBON_STOP_STUDIO
     }
 }
 exit 0
 "#;
+
+/// The FullAPI extraction, stopping its Studio only while holding Studio's
+/// credential locks: a Studio may sign in while it writes the dump.
+#[cfg(target_os = "linux")]
+fn full_api_powershell() -> String {
+	use crate::studio_credentials::{guard_call, guard_function, OnLockTimeout};
+	let stop = guard_call(
+		"taskkill.exe /F /T /PID $process.Id *> $null\n$null = $process.WaitForExit(15000)",
+		OnLockTimeout::StopAnyway,
+	);
+	format!(
+		"{}\n{}",
+		guard_function(),
+		FULL_API_POWERSHELL.replace("CARBON_STOP_STUDIO", &stop)
+	)
+}
 
 #[cfg(target_os = "linux")]
 fn windows_path(path: &std::path::Path) -> Result<std::ffi::OsString> {
@@ -1190,7 +1206,7 @@ fn generate_api_dump(studio_info: &studio::StudioInfo, output_path: &std::path::
 	let (studio, output) = (windows_path(&studio_info.executable)?, windows_path(output_path)?);
 	let mut command = crate::studio::powershell_command()?;
 	command
-		.args(["-NoProfile", "-NonInteractive", "-Command", FULL_API_POWERSHELL])
+		.args(["-NoProfile", "-NonInteractive", "-Command", &full_api_powershell()])
 		.env("CARBON_REFLECTION_STUDIO", studio)
 		.env("CARBON_REFLECTION_OUTPUT", output);
 	let mut wslenv = env::var("WSLENV").unwrap_or_default();

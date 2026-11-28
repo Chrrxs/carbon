@@ -1791,9 +1791,12 @@ fn quick_save_test_session_script(studio: &StudioProcessIdentity, since_filetime
 		.unwrap_or(&studio.studio_executable);
 	let encoded_name = BASE64_STANDARD.encode(executable_name.as_bytes());
 	let process_id = studio.process_id;
-	format!(
+	// The test server signs in during its first second. Its sessions are found
+	// and stopped while Studio's credential locks are held, so none of them dies
+	// mid-rotation; if a stuck Studio keeps the locks, the Carbon plugin's
+	// backstop ends the test gracefully instead.
+	let stop = format!(
 		r#"
-{validation}
 $name = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded_name}'))
 $since = [DateTime]::FromFileTimeUtc({since_filetime})
 function Get-CarbonTestSession([uint32]$parent, [string]$task) {{
@@ -1809,13 +1812,36 @@ foreach ($server in Get-CarbonTestSession {process_id} 'StartServer') {{
 	$targets += $server
 	$targets += Get-CarbonTestSession $server.ProcessId 'StartClient'
 }}
+$stopped = @()
 foreach ($target in $targets) {{
-	Stop-Process -Id $target.ProcessId -Force -ErrorAction SilentlyContinue
+	$process = Get-Process -Id $target.ProcessId -ErrorAction SilentlyContinue
+	if ($null -eq $process) {{ continue }}
+	Stop-Process -InputObject $process -Force -ErrorAction SilentlyContinue
+	$stopped += $process
+}}
+foreach ($process in $stopped) {{
+	$null = $process.WaitForExit(15000)
 }}
 Write-Output $targets.Count
-"#,
-		validation = validate_process_script(process_id, &studio.studio_executable, studio.creation_filetime)
+"#
+	);
+	format!(
+		"{}\n{}",
+		validate_process_script(process_id, &studio.studio_executable, studio.creation_filetime),
+		crate::studio_credentials::guarded(&stop, crate::studio_credentials::OnLockTimeout::Refuse)
 	)
+}
+
+/// Stop exactly one Studio process, waiting until it has exited, while holding
+/// Studio's credential locks. The user asked for this stop, so it proceeds even
+/// past a Studio stuck holding them.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn terminate_process_script(process_id: u32, executable: &str, creation_filetime: u64) -> String {
+	let stop = format!(
+		"{}\nStop-Process -Id {process_id} -Force -ErrorAction Stop\n$null = $process.WaitForExit(15000)\n",
+		validate_process_script(process_id, executable, creation_filetime)
+	);
+	crate::studio_credentials::guarded(&stop, crate::studio_credentials::OnLockTimeout::StopAnyway)
 }
 
 fn terminate_process(process_id: u32, executable: &str, creation_filetime: u64) -> Result<()> {
@@ -1825,10 +1851,7 @@ fn terminate_process(process_id: u32, executable: &str, creation_filetime: u64) 
 	}
 	#[cfg(any(target_os = "linux", target_os = "windows"))]
 	{
-		let script = format!(
-			"{}\nStop-Process -Id {process_id} -Force -ErrorAction Stop\n",
-			validate_process_script(process_id, executable, creation_filetime)
-		);
+		let script = terminate_process_script(process_id, executable, creation_filetime);
 		let output = powershell_command()?
 			.args(["-NoProfile", "-NonInteractive", "-Command", &script])
 			.output()?;
@@ -2952,6 +2975,134 @@ mod tests {
 		assert_eq!(report["active_policy"], "active");
 		assert_eq!(report["active_guarded_threads"], 0);
 		assert_eq!(report["strict_hook_blocks_activation"], true);
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "windows"))]
+	#[test]
+	fn quick_save_test_sessions_stop_only_while_holding_studio_credential_locks() {
+		let studio = StudioProcessIdentity {
+			process_id: 47_312,
+			studio_executable: r"C:\Roblox\RobloxStudioBeta.exe".to_owned(),
+			creation_filetime: 133_700_123_456,
+		};
+		let script = quick_save_test_session_script(&studio, 133_700_000_000);
+
+		// A test server signs in within its first second, rotating the shared
+		// sign-in credential. Stopping it mid-rotation revokes the credential
+		// for every Studio on the host, so the stop waits for Studio's own locks.
+		let stop = script.find("Stop-Process").expect("the reaper stops the test session");
+		for name in [
+			"www.roblox.com-RefreshingAccessTokenMutex-Studio",
+			"www.roblox.com-oauth2RefreshToken-Studio",
+		] {
+			let lock = script
+				.find(name)
+				.unwrap_or_else(|| panic!("the reaper must hold {name}"));
+			assert!(lock < stop, "{name} must be held before any test process stops");
+		}
+		assert!(
+			script[stop..].contains("WaitForExit"),
+			"a stopped process must be gone before the credential locks are released"
+		);
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "windows"))]
+	#[test]
+	fn guarded_stop_scripts_are_valid_powershell() {
+		#[cfg(target_os = "linux")]
+		if std::env::var_os("WSL_DISTRO_NAME").is_none() {
+			return;
+		}
+		let studio = StudioProcessIdentity {
+			process_id: 47_312,
+			studio_executable: r"C:\Roblox\RobloxStudioBeta.exe".to_owned(),
+			creation_filetime: 133_700_123_456,
+		};
+		for script in [
+			quick_save_test_session_script(&studio, 133_700_000_000),
+			terminate_process_script(47_312, r"C:\Roblox\RobloxStudioBeta.exe", 133_700_123_456),
+		] {
+			let encoded = BASE64_STANDARD.encode(script.as_bytes());
+			let output = powershell_command()
+				.unwrap()
+				.args([
+					"-NoProfile",
+					"-NonInteractive",
+					"-Command",
+					&format!(
+						"$errors = $null; $script = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')); \
+						 $null = [System.Management.Automation.Language.Parser]::ParseInput($script, [ref]$null, [ref]$errors); \
+						 $errors | ForEach-Object {{ [Console]::Out.WriteLine($_.Message) }}"
+					),
+				])
+				.output()
+				.unwrap();
+			assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+			assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "", "{script}");
+		}
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "windows"))]
+	#[test]
+	fn managed_studio_stops_only_while_holding_studio_credential_locks() {
+		let script = terminate_process_script(47_312, r"C:\Roblox\RobloxStudioBeta.exe", 133_700_123_456);
+
+		let stop = script
+			.find("Stop-Process -Id 47312")
+			.expect("the exact process is stopped");
+		for name in crate::studio_credentials::CREDENTIAL_LOCKS {
+			assert!(
+				script.find(name).is_some_and(|lock| lock < stop),
+				"{name} must be held first"
+			);
+		}
+		assert!(script[stop..].contains("WaitForExit"));
+		assert!(
+			script.contains("-StopAnyway $true"),
+			"a requested stop may not be refused"
+		);
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "windows"))]
+	#[test]
+	fn terminate_process_stops_the_exact_process_and_waits_for_its_exit() {
+		#[cfg(target_os = "linux")]
+		if std::env::var_os("WSL_DISTRO_NAME").is_none() {
+			return;
+		}
+		let mut victim = powershell_command()
+			.unwrap()
+			.args([
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				"$self = Get-Process -Id $PID; \
+				 [Console]::Out.WriteLine(\"$PID`t$($self.Path)`t$($self.StartTime.ToUniversalTime().ToFileTimeUtc())\"); \
+				 [Console]::Out.Flush(); Start-Sleep -Seconds 60",
+			])
+			.stdout(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let mut line = String::new();
+		std::io::BufRead::read_line(&mut std::io::BufReader::new(victim.stdout.as_mut().unwrap()), &mut line).unwrap();
+		let fields = line.trim().split('\t').collect::<Vec<_>>();
+		let (process_id, executable, creation_filetime) =
+			(fields[0].parse().unwrap(), fields[1], fields[2].parse().unwrap());
+
+		let output = powershell_command()
+			.unwrap()
+			.args([
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				&terminate_process_script(process_id, executable, creation_filetime),
+			])
+			.output()
+			.unwrap();
+
+		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+		let status = victim.wait().unwrap();
+		assert!(!status.success(), "the exact process must have been stopped");
 	}
 
 	#[cfg(any(target_os = "linux", target_os = "windows"))]
