@@ -228,19 +228,28 @@ mod tests {
 			guard_function(),
 			guard_call_with(&[&lock], Duration::from_secs(5), "exit 3", OnLockTimeout::Refuse)
 		);
-		let output = powershell().unwrap().arg(script).output().unwrap();
-		assert_eq!(output.status.code(), Some(3));
-
-		// A lock the guard failed to release would be reported abandoned.
-		let probe = powershell()
+		// The guarded script runs as a native child of one PowerShell, which then
+		// probes the lock; a lock the guard failed to release reads as abandoned.
+		let encoded = base64::Engine::encode(
+			&base64::engine::general_purpose::STANDARD,
+			script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>(),
+		);
+		let output = powershell()
 			.unwrap()
 			.arg(format!(
-				"$lock = New-Object System.Threading.Mutex($false, '{lock}'); \
-				 try {{ [Console]::Out.WriteLine($lock.WaitOne(0)) }} \
-				 catch [System.Threading.AbandonedMutexException] {{ [Console]::Out.WriteLine('abandoned') }}"
+				"powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}; $code = $LASTEXITCODE; \
+				 $lock = New-Object System.Threading.Mutex($false, '{lock}'); \
+				 try {{ $state = $lock.WaitOne(0) }} catch [System.Threading.AbandonedMutexException] {{ $state = 'abandoned' }}; \
+				 [Console]::Out.WriteLine(\"$code $state\")"
 			))
 			.output()
 			.unwrap();
-		assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "True");
+		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+		assert_eq!(
+			String::from_utf8_lossy(&output.stdout).trim(),
+			"3 True",
+			"{}",
+			String::from_utf8_lossy(&output.stderr)
+		);
 	}
 }
