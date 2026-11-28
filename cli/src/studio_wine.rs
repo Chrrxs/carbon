@@ -24,6 +24,8 @@ use std::{
 	time::{Duration, Instant},
 };
 
+use crate::{studio_credentials::OnLockTimeout, wine_credentials::CredentialLocks};
+
 pub(crate) const LAUNCHER_ENV: &str = "ROBLOX_STUDIO_WINE_LAUNCHER";
 const PREFIX_ENV: &str = "WINEPREFIX";
 const STUDIO_EXE_ENV: &str = "ROBLOX_STUDIO_EXE";
@@ -634,16 +636,18 @@ impl OwnedStudio {
 
 	/// Stop exactly this Studio, then reap it.
 	pub(crate) fn stop(self) -> Result<()> {
-		self.stop_with(ProcFs::system())
+		let host = WineHost::current()?;
+		let locks = CredentialLocks::through(host.map(|host| host.launcher.as_path()), OnLockTimeout::StopAnyway);
+		self.stop_with(ProcFs::system(), &locks)
 	}
 
-	fn stop_with(mut self, proc: &ProcFs) -> Result<()> {
+	fn stop_with(mut self, proc: &ProcFs, locks: &CredentialLocks) -> Result<()> {
 		// A reaped PID may already belong to another process, so never signal it.
 		if self.exited()? {
 			return Ok(());
 		}
 		// The unreaped child cannot be recycled, so the fallback kill is exact.
-		let stopped = terminate_with(proc, self.process_id, self.creation_filetime);
+		let stopped = terminate_with(proc, self.process_id, self.creation_filetime, locks);
 		if stopped.is_err() {
 			let _ = self.child.kill();
 		}
@@ -702,11 +706,15 @@ fn await_studio_exec(proc: &ProcFs, child: &mut Child, exec_timeout: Duration) -
 	}
 }
 
+/// Stop the exact managed Studio, holding its sign-in locks; the user asked for
+/// this stop, so it proceeds even past a Studio stuck holding them.
 pub(crate) fn terminate(process_id: u32, creation_filetime: u64) -> Result<()> {
-	terminate_with(ProcFs::system(), process_id, creation_filetime)
+	let host = WineHost::current()?;
+	let locks = CredentialLocks::through(host.map(|host| host.launcher.as_path()), OnLockTimeout::StopAnyway);
+	terminate_with(ProcFs::system(), process_id, creation_filetime, &locks)
 }
 
-fn terminate_with(proc: &ProcFs, process_id: u32, creation_filetime: u64) -> Result<()> {
+fn terminate_with(proc: &ProcFs, process_id: u32, creation_filetime: u64, locks: &CredentialLocks) -> Result<()> {
 	let Some(pidfd) = PidFd::open(process_id)? else {
 		return Ok(());
 	};
@@ -720,6 +728,12 @@ fn terminate_with(proc: &ProcFs, process_id: u32, creation_filetime: u64) -> Res
 		identity.matches(creation_filetime),
 		"PID {process_id} is no longer the managed Roblox Studio process"
 	);
+	let environ = proc.read_process_file(process_id, "environ")?;
+	locks.hold_while(environ.as_deref(), || stop_process(&pidfd, process_id))
+}
+
+/// Ask a Studio to exit, kill it after the grace period, and wait until it has.
+fn stop_process(pidfd: &PidFd, process_id: u32) -> Result<()> {
 	if !pidfd.signal(libc::SIGTERM)? || pidfd.wait(Some(STUDIO_STOP_GRACE))? {
 		return Ok(());
 	}
@@ -764,12 +778,22 @@ fn is_quick_save_test_session(command_line: &[u8], place_file_name: &str) -> boo
 /// Stop the Studio test server and clients a quick save of `place_file_name`
 /// started at or after `since_filetime`. Wine detaches child processes from
 /// their Linux parent, so the task and launch place identify the session.
+/// The sessions are stopped under one hold of Studio's sign-in locks; while a
+/// stuck Studio keeps them, nothing is stopped and the Carbon plugin's backstop
+/// ends the test gracefully instead.
 pub(crate) fn stop_quick_save_test_sessions(place_file_name: &str, since_filetime: u64) -> Result<usize> {
-	stop_quick_save_test_sessions_with(ProcFs::system(), place_file_name, since_filetime)
+	let host = WineHost::current()?;
+	let locks = CredentialLocks::through(host.map(|host| host.launcher.as_path()), OnLockTimeout::Refuse);
+	stop_quick_save_test_sessions_with(ProcFs::system(), place_file_name, since_filetime, &locks)
 }
 
-fn stop_quick_save_test_sessions_with(proc: &ProcFs, place_file_name: &str, since_filetime: u64) -> Result<usize> {
-	let mut stopped = 0;
+fn stop_quick_save_test_sessions_with(
+	proc: &ProcFs,
+	place_file_name: &str,
+	since_filetime: u64,
+	locks: &CredentialLocks,
+) -> Result<usize> {
+	let mut sessions = Vec::new();
 	for process_id in proc.studio_processes()? {
 		let Some(identity) = proc.identity(process_id)? else {
 			continue;
@@ -783,10 +807,28 @@ fn stop_quick_save_test_sessions_with(proc: &ProcFs, place_file_name: &str, sinc
 		if !is_quick_save_test_session(&command_line, place_file_name) {
 			continue;
 		}
-		terminate_with(proc, process_id, identity.creation_filetime)?;
-		stopped += 1;
+		let Some(pidfd) = PidFd::open(process_id)? else {
+			continue;
+		};
+		// The pidfd pins the process, so this identity check stays exact.
+		if !proc
+			.identity(process_id)?
+			.is_some_and(|current| current.matches(identity.creation_filetime))
+		{
+			continue;
+		}
+		sessions.push((process_id, pidfd));
 	}
-	Ok(stopped)
+	let Some((first, _)) = sessions.first() else {
+		return Ok(0);
+	};
+	let environ = proc.read_process_file(*first, "environ")?;
+	locks.hold_while(environ.as_deref(), || {
+		for (process_id, pidfd) in &sessions {
+			stop_process(pidfd, *process_id)?;
+		}
+		Ok(sessions.len())
+	})
 }
 
 #[cfg(test)]
@@ -1157,6 +1199,13 @@ mod tests {
 
 	const TEST_STUDIO: &str = "carbon-wine-test-studio";
 
+	/// Stops whose sign-in locks are not under test take none.
+	const UNGUARDED: CredentialLocks<'static> = CredentialLocks {
+		launcher: None,
+		helper: None,
+		on_timeout: OnLockTimeout::StopAnyway,
+	};
+
 	/// Spawn a harmless `sleep` whose argv[0] matches the test Studio name.
 	/// Exec publishes argv shortly after `spawn` returns, so wait for it.
 	fn test_studio(proc: &ProcFs) -> (std::process::Child, ProcessIdentity) {
@@ -1184,15 +1233,113 @@ mod tests {
 		let (mut child, identity) = test_studio(&proc);
 		let process_id = child.id();
 
-		let error = terminate_with(&proc, process_id, identity.creation_filetime + 3 * 10_000_000).unwrap_err();
+		let error = terminate_with(
+			&proc,
+			process_id,
+			identity.creation_filetime + 3 * 10_000_000,
+			&UNGUARDED,
+		)
+		.unwrap_err();
 		assert!(format!("{error:#}").contains("no longer the managed Roblox Studio"));
 		let other = ProcFs::new("/proc", STUDIO_EXECUTABLE_NAME);
-		assert!(terminate_with(&other, process_id, identity.creation_filetime).is_err());
+		assert!(terminate_with(&other, process_id, identity.creation_filetime, &UNGUARDED).is_err());
 		assert_eq!(child.try_wait().unwrap(), None);
 
-		terminate_with(&proc, process_id, identity.creation_filetime + 10_000_000).unwrap();
+		terminate_with(&proc, process_id, identity.creation_filetime + 10_000_000, &UNGUARDED).unwrap();
 		assert!(child.wait().unwrap().code().is_none());
-		terminate_with(&proc, process_id, identity.creation_filetime).unwrap();
+		terminate_with(&proc, process_id, identity.creation_filetime, &UNGUARDED).unwrap();
+	}
+
+	/// A test Studio running in the Wine prefix `prefix`.
+	fn test_studio_in(proc: &ProcFs, prefix: &Path) -> (std::process::Child, ProcessIdentity) {
+		let mut child = Command::new("sleep")
+			.arg0(format!("/carbon/{TEST_STUDIO}"))
+			.arg("30")
+			.env(PREFIX_ENV, prefix)
+			.spawn()
+			.unwrap();
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while Instant::now() < deadline {
+			let identity = proc.identity(child.id()).unwrap().unwrap();
+			if identity.studio {
+				return (child, identity);
+			}
+			thread::sleep(Duration::from_millis(10));
+		}
+		child.kill().unwrap();
+		child.wait().unwrap();
+		panic!("test Studio never published its argv");
+	}
+
+	/// Stands in for the credential lock helper when `/bin/bash` is the launcher.
+	/// It answers `reply` and records the prefix it ran in and whether Studio
+	/// `watched` was alive (a zombie counts as gone) when it took and released the locks.
+	fn lock_helper(directory: &Path, watched: u32, reply: &str) -> (PathBuf, PathBuf) {
+		let log = directory.join("locks");
+		let helper = directory.join("studio-credential-lock.sh");
+		fs::write(
+			&helper,
+			format!(
+				"alive() {{ state=$(cut -d' ' -f3 /proc/{watched}/stat 2>/dev/null); \
+				 if [ -n \"$state\" ] && [ \"$state\" != Z ]; then echo alive; else echo gone; fi; }}\n\
+				 echo \"{reply} $WINEPREFIX $(alive)\" >> '{log}'\n\
+				 echo {reply}\n\
+				 [ {reply} = held ] || exit 75\n\
+				 read -r _\n\
+				 echo \"released $(alive)\" >> '{log}'\n\
+				 echo released\n",
+				log = log.display()
+			),
+		)
+		.unwrap();
+		(helper, log)
+	}
+
+	#[test]
+	fn stopping_a_wine_studio_holds_the_sign_in_locks_of_its_prefix() {
+		let directory = tempfile::tempdir().unwrap();
+		let proc = ProcFs::new("/proc", TEST_STUDIO);
+		let prefix = directory.path().join("prefix");
+		let (mut child, identity) = test_studio_in(&proc, &prefix);
+		let (helper, log) = lock_helper(directory.path(), child.id(), "held");
+		let locks = CredentialLocks {
+			launcher: Some(Path::new("/bin/bash")),
+			helper: Some(&helper),
+			on_timeout: OnLockTimeout::StopAnyway,
+		};
+
+		terminate_with(&proc, child.id(), identity.creation_filetime, &locks).unwrap();
+
+		assert!(child.wait().unwrap().code().is_none());
+		assert_eq!(
+			fs::read_to_string(log).unwrap(),
+			format!("held {} alive\nreleased gone\n", prefix.display())
+		);
+	}
+
+	#[test]
+	fn quick_save_reaper_leaves_sessions_running_while_studio_keeps_its_sign_in_locks() {
+		let directory = tempfile::tempdir().unwrap();
+		let proc = ProcFs::new("/proc", TEST_STUDIO);
+		let place = format!("carbon-serve-{}.rbxl", uuid::Uuid::new_v4().simple());
+		let (mut session, identity) = test_session(&proc, &format!("/tmp/{place}"));
+		let (helper, _) = lock_helper(directory.path(), session.id(), "timeout");
+		let locks = CredentialLocks {
+			launcher: Some(Path::new("/bin/bash")),
+			helper: Some(&helper),
+			on_timeout: OnLockTimeout::Refuse,
+		};
+
+		let error = stop_quick_save_test_sessions_with(&proc, &place, identity.creation_filetime, &locks).unwrap_err();
+
+		assert!(format!("{error:#}").contains("sign-in lock"), "{error:#}");
+		assert_eq!(
+			session.try_wait().unwrap(),
+			None,
+			"the session is left for the plugin to end"
+		);
+		session.kill().unwrap();
+		session.wait().unwrap();
 	}
 
 	#[test]
@@ -1229,7 +1376,7 @@ mod tests {
 		let proc = ProcFs::new("/proc", TEST_STUDIO);
 		let identity = proc.identity(studio.process_id).unwrap().unwrap();
 		assert!(identity.matches(studio.creation_filetime));
-		terminate_with(&proc, studio.process_id, studio.creation_filetime).unwrap();
+		terminate_with(&proc, studio.process_id, studio.creation_filetime, &UNGUARDED).unwrap();
 	}
 
 	#[test]
@@ -1244,7 +1391,7 @@ mod tests {
 		.unwrap();
 		let process_id = studio.process_id;
 		assert!(!studio.exited().unwrap());
-		studio.stop_with(&proc).unwrap();
+		studio.stop_with(&proc, &UNGUARDED).unwrap();
 		assert_eq!(proc.identity(process_id).unwrap(), None);
 
 		let mut finished = bash_launch(
@@ -1259,7 +1406,7 @@ mod tests {
 			assert!(Instant::now() < deadline, "test Studio never exited");
 			thread::sleep(Duration::from_millis(20));
 		}
-		finished.stop_with(&proc).unwrap();
+		finished.stop_with(&proc, &UNGUARDED).unwrap();
 		assert_eq!(proc.identity(process_id).unwrap(), None);
 	}
 
@@ -1358,10 +1505,14 @@ mod tests {
 		let (mut session, identity) = test_session(&proc, &format!("/tmp/{place}"));
 
 		let future = identity.creation_filetime + 10 * FILETIME_TICKS_PER_SECOND;
-		assert_eq!(stop_quick_save_test_sessions_with(&proc, &place, future).unwrap(), 0);
+		assert_eq!(
+			stop_quick_save_test_sessions_with(&proc, &place, future, &UNGUARDED).unwrap(),
+			0
+		);
 		assert_eq!(session.try_wait().unwrap(), None);
 
-		let stopped = stop_quick_save_test_sessions_with(&proc, &place, identity.creation_filetime).unwrap();
+		let stopped =
+			stop_quick_save_test_sessions_with(&proc, &place, identity.creation_filetime, &UNGUARDED).unwrap();
 		assert_eq!(stopped, 1);
 		assert!(session.wait().unwrap().code().is_none());
 		assert_eq!(other_place.try_wait().unwrap(), None);

@@ -32,6 +32,8 @@ pub(crate) mod studio_plugin;
 #[cfg(target_os = "linux")]
 pub(crate) mod studio_wine;
 pub mod util;
+#[cfg(target_os = "linux")]
+pub(crate) mod wine_credentials;
 
 /// Global type for snapshot and instance properties
 pub type Properties = UstrMap<Variant>;
