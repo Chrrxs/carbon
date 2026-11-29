@@ -578,7 +578,9 @@ mod tests {
 		let coordinator = QuickSaveCoordinator::new(host(
 			directory.path(),
 			Arc::new(move |since| {
-				let lock_free = acquire_lock(&lock_file, Duration::ZERO).is_ok();
+				// A test elsewhere may fork while the lock closes, and its child
+				// briefly shares the descriptor, so allow a moment for that.
+				let lock_free = acquire_lock(&lock_file, Duration::from_secs(2)).is_ok();
 				let mut seen = seen.lock().unwrap();
 				seen.push((since, lock_free));
 				Ok(usize::from(seen.len() < 3))
