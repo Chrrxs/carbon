@@ -334,6 +334,13 @@ accept the first verified auto-recovery or manual save over the temporary
 `carbon-serve-*.rbxl` launch place, or keep the last capture when Studio
 reports no change, instead of waiting for an auto-recovery file Studio would
 never write.
+
+If the managed Studio process has already exited, `carbon stop` checks its
+native PID and creation time, finishes any recovery already accepted, and
+retains the last valid manifest instead of waiting for a new save. A stale
+plugin subscription does not keep the port open. A lost broker connection
+alone is not proof of process exit.
+
 Pressing Ctrl+C in the `carbon serve` terminal follows the same default
 shutdown path. A second Ctrl+C forces cleanup.
 

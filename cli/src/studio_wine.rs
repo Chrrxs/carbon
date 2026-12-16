@@ -522,6 +522,13 @@ impl ProcFs {
 		}))
 	}
 
+	fn managed_process_exited(&self, process_id: u32, creation_filetime: u64) -> Result<bool> {
+		// An unreadable or abbreviated command line is not evidence of exit.
+		Ok(self.identity(process_id)?.is_none_or(|identity| {
+			identity.exited() || !start_time_matches(creation_filetime, identity.creation_filetime)
+		}))
+	}
+
 	fn studio_processes(&self) -> Result<Vec<u32>> {
 		let entries = fs::read_dir(&self.root).with_context(|| format!("failed to read {}", self.root.display()))?;
 		let mut processes = Vec::new();
@@ -752,6 +759,10 @@ pub(crate) fn wait_for_exit(process_id: u32) -> Result<()> {
 		pidfd.wait(None)?;
 	}
 	Ok(())
+}
+
+pub(crate) fn managed_process_exited(process_id: u32, creation_filetime: u64) -> Result<bool> {
+	ProcFs::system().managed_process_exited(process_id, creation_filetime)
 }
 
 pub(crate) fn is_running() -> Result<bool> {
@@ -1135,6 +1146,25 @@ mod tests {
 		assert!(proc.identity(4244).unwrap().unwrap().exited());
 		assert_eq!(proc.identity(4245).unwrap(), None);
 		assert_eq!(proc.studio_processes().unwrap(), vec![4242]);
+	}
+
+	#[test]
+	fn managed_exit_probe_distinguishes_missing_reused_and_unreadable_wine_processes() {
+		let root = proc_root(1_700_000_000);
+		let proc = ProcFs::new(root.path(), STUDIO_EXECUTABLE_NAME);
+		proc_process(root.path(), 7, "studio", 'S', 0, b"RobloxStudioBeta.exe\0");
+		let started = proc.identity(7).unwrap().unwrap().creation_filetime;
+		assert!(!proc.managed_process_exited(7, started).unwrap());
+		assert!(proc.managed_process_exited(8, started).unwrap());
+		assert!(proc
+			.managed_process_exited(7, started - START_TIME_TOLERANCE - 1)
+			.unwrap());
+		proc_process(root.path(), 7, "studio", 'S', 0, b"");
+		assert!(!proc.managed_process_exited(7, started).unwrap());
+		proc_process(root.path(), 7, "studio", 'Z', 0, b"");
+		assert!(proc.managed_process_exited(7, started).unwrap());
+		fs::write(root.path().join("7/stat"), "invalid").unwrap();
+		assert!(proc.managed_process_exited(7, started).is_err());
 	}
 
 	#[test]

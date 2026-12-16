@@ -7,7 +7,10 @@ use std::{
 	fs,
 	path::{Path, PathBuf},
 	process::{Command, Stdio},
-	sync::{Arc, Mutex},
+	sync::{
+		atomic::{AtomicBool, Ordering},
+		Arc, Mutex,
+	},
 	thread,
 	time::{Duration, Instant},
 };
@@ -510,6 +513,7 @@ pub struct ManagedStudio {
 	launch: ManagedLaunch,
 	studio_executable: String,
 	startup_guard: Arc<Mutex<Option<studio_plugin::Installation>>>,
+	exit_confirmed: Arc<AtomicBool>,
 }
 
 impl ManagedStudio {
@@ -567,7 +571,21 @@ impl ManagedStudio {
 		}
 	}
 
+	/// A lost plugin or broker connection says nothing about unsaved edits.
+	/// Only a native observation of this launch can bypass the final save.
+	pub(crate) fn has_exited(&self) -> Result<bool> {
+		if !self.exit_confirmed.load(Ordering::Acquire)
+			&& managed_process_exited(self.launch.process_id, self.launch.creation_filetime)?
+		{
+			self.exit_confirmed.store(true, Ordering::Release);
+		}
+		Ok(self.exit_confirmed.load(Ordering::Acquire))
+	}
+
 	pub fn stop(&self) -> Result<()> {
+		if self.exit_confirmed.load(Ordering::Acquire) {
+			return Ok(());
+		}
 		close_managed_launch(&self.launch, &self.studio_executable)
 	}
 }
@@ -1719,7 +1737,67 @@ pub fn launch_managed(path: PathBuf, _studio_dir: &Path, desktop_name: &str) -> 
 		launch,
 		studio_executable,
 		startup_guard: Arc::new(Mutex::new(Some(installation))),
+		exit_confirmed: Arc::new(AtomicBool::new(false)),
 	})
+}
+
+/// On WSL the PID belongs to Windows, not to the Linux PID namespace.
+/// A reused PID also means the original process is gone. Never interpret an
+/// access error, missing interop, or a malformed reply as proof of exit.
+fn managed_process_exited(process_id: u32, creation_filetime: u64) -> Result<bool> {
+	#[cfg(target_os = "linux")]
+	if wine_host()?.is_some() {
+		return crate::studio_wine::managed_process_exited(process_id, creation_filetime);
+	}
+	#[cfg(any(target_os = "linux", target_os = "windows"))]
+	{
+		let script = format!(
+			r#"
+$ErrorActionPreference = 'Stop'
+try {{ $process = [Diagnostics.Process]::GetProcessById({process_id}) }}
+catch [ArgumentException] {{ 'exited'; exit 0 }}
+if ($process.HasExited -or $process.StartTime.ToFileTimeUtc() -ne {creation_filetime}) {{
+    'exited'
+}} else {{
+    'running'
+}}
+"#
+		);
+		// Interop can itself be unavailable during shutdown. Bound the helper,
+		// not the Studio process it observes.
+		let mut probe = powershell_command()?
+			.args(["-NoProfile", "-NonInteractive", "-Command", &script])
+			.stdin(Stdio::null())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::null())
+			.spawn()
+			.context("failed to check the managed Studio process")?;
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while probe.try_wait()?.is_none() {
+			if Instant::now() >= deadline {
+				let _ = probe.kill();
+				let _ = probe.wait();
+				anyhow::bail!("managed Studio process lookup timed out");
+			}
+			thread::sleep(Duration::from_millis(25));
+		}
+		let output = probe.wait_with_output()?;
+		ensure!(
+			output.status.success(),
+			"Studio process lookup failed: {}",
+			output.status
+		);
+		match String::from_utf8_lossy(&output.stdout).trim() {
+			"exited" => Ok(true),
+			"running" => Ok(false),
+			_ => anyhow::bail!("unexpected Studio process lookup response"),
+		}
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+	{
+		let _ = (process_id, creation_filetime);
+		Ok(false)
+	}
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -3034,6 +3112,40 @@ mod tests {
 			);
 		}
 		assert!(script[stop..].contains("WaitForExit"));
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "windows"))]
+	#[test]
+	fn managed_exit_probe_distinguishes_running_reused_and_exited_windows_processes() {
+		#[cfg(target_os = "linux")]
+		if std::env::var_os("WSL_DISTRO_NAME").is_none() {
+			return;
+		}
+		// The stand-in exits on EOF. Neither the probe nor the test stops it.
+		let mut child = powershell_command()
+			.unwrap()
+			.args([
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				"$self = Get-Process -Id $PID; \
+				 [Console]::Out.WriteLine(\"$PID`t$($self.StartTime.ToFileTimeUtc())\"); \
+				 [Console]::Out.Flush(); $null = [Console]::ReadLine()",
+			])
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let mut line = String::new();
+		std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().unwrap()), &mut line).unwrap();
+		let (pid, started) = line.trim().split_once('\t').unwrap();
+		let (pid, started) = (pid.parse().unwrap(), started.parse().unwrap());
+		assert!(!managed_process_exited(pid, started).unwrap());
+		assert!(managed_process_exited(pid, started - 1).unwrap());
+		assert!(child.try_wait().unwrap().is_none());
+		drop(child.stdin.take());
+		assert!(child.wait().unwrap().success());
+		assert!(managed_process_exited(pid, started).unwrap());
 	}
 
 	#[cfg(any(target_os = "linux", target_os = "windows"))]

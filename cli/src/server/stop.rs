@@ -48,7 +48,7 @@ async fn main(
 	let Some(stop_handle) = stop_handle.get().cloned() else {
 		return HttpResponse::InternalServerError().body("Carbon server stop handle is unavailable");
 	};
-	info!("Carbon stop requested; capturing the connected Studio place before shutdown");
+	info!("Carbon stop requested; preparing managed Studio shutdown");
 	let shutdown_core = Arc::clone(core.get_ref());
 	let capture = actix_web::rt::task::spawn_blocking(move || {
 		settle_stop(
@@ -66,22 +66,20 @@ async fn main(
 					actix_web::rt::time::sleep(Duration::from_millis(50)).await;
 					stop_handle.stop(false).await;
 				});
-				info!("Captured Studio before Carbon stop: {message}");
-				HttpResponse::Ok().body(format!(
-					"Capture Manifest completed: {message}. Carbon stopped successfully"
-				))
+				info!("Carbon stop: {message}");
+				HttpResponse::Ok().body(format!("{message}. Carbon stopped successfully"))
 			}
 			Err(capture_error) => {
 				error!("automatic Capture Manifest before Carbon stop failed: {capture_error:#}");
 				HttpResponse::InternalServerError().body(format!(
-					"Automatic Capture Manifest before Carbon stop failed: {capture_error:#}. Carbon and Studio remain running so the uncaptured place is not discarded"
+					"Automatic Capture Manifest before Carbon stop failed: {capture_error:#}. Carbon remains running so the uncaptured place is not discarded"
 				))
 			}
 		},
 		Err(join_error) => {
 			error!("automatic Capture Manifest worker before Carbon stop failed: {join_error}");
 			HttpResponse::InternalServerError().body(format!(
-				"Automatic Capture Manifest worker before Carbon stop failed: {join_error}. Carbon and Studio remain running so the uncaptured place is not discarded"
+				"Automatic Capture Manifest worker before Carbon stop failed: {join_error}. Carbon remains running so the uncaptured place is not discarded"
 			))
 		}
 	}

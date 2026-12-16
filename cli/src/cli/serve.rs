@@ -202,9 +202,9 @@ fn capture_before_shutdown(core: &Arc<Core>) -> Result<()> {
 		);
 		return Ok(());
 	}
-	crate::carbon_info!("End signal received; capturing the connected Studio place before shutdown");
+	crate::carbon_info!("End signal received; preparing managed Studio shutdown");
 	let message = core.capture_before_shutdown()?;
-	crate::carbon_info!("Captured Studio before shutdown: {}", message.bold());
+	crate::carbon_info!("Studio shutdown: {}", message.bold());
 	Ok(())
 }
 
@@ -581,6 +581,8 @@ impl Serve {
 			let prepared = Arc::new(Mutex::new(None));
 			let prepared_result = Arc::clone(&prepared);
 			let active_core = Arc::clone(&core);
+			let observed_studio = managed_studio.clone();
+			core.register_studio_exit_probe(move || observed_studio.has_exited());
 			let shutdown_studio = managed_studio.clone();
 			let active_shutdown_failure = Arc::clone(&shutdown_failure);
 			let reload_project = project_path.clone();

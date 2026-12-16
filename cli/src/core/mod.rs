@@ -16,7 +16,7 @@ use std::{
 	path::PathBuf,
 	sync::{
 		atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
-		Arc, Condvar, Mutex, MutexGuard, RwLock, Weak,
+		Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak,
 	},
 	thread::{self, Builder},
 	time::{Duration, Instant, SystemTime},
@@ -73,6 +73,7 @@ pub struct Core {
 	playtest_stop: crate::quick_save::PlaytestStopSignal,
 	shutdown_recovery_studio_generation: Mutex<Option<String>>,
 	shutdown_coordinator: ShutdownCoordinator,
+	studio_exit_probe: OnceLock<Box<dyn Fn() -> Result<bool> + Send + Sync>>,
 	quick_save: Mutex<Option<Arc<crate::quick_save::QuickSaveCoordinator>>>,
 	quick_save_gate: Mutex<QuickSaveGate>,
 }
@@ -420,6 +421,81 @@ mod manifest_capture_retry_tests {
 				return;
 			}
 		})
+	}
+
+	#[test]
+	fn stop_after_studio_exit_releases_the_port_despite_a_stale_subscription() {
+		let session = idle_quick_save_session("stop-exited", false);
+		let QuickSaveSession { core, directory, .. } = session;
+		let before = core.source_generation();
+		let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+			.arg("--list")
+			.stdout(std::process::Stdio::null())
+			.spawn()
+			.unwrap();
+		assert!(child.wait().unwrap().success());
+		let child = Mutex::new(child);
+		core.register_studio_exit_probe(move || Ok(child.lock().unwrap().try_wait()?.is_some()));
+		assert!(core.queue().is_subscribed(7), "no unsubscribe on a crash");
+
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let address = listener.local_addr().unwrap();
+		let server = crate::server::Server::new(Arc::clone(&core), "127.0.0.1", address.port());
+		let (abort, abort_rx) = std::sync::mpsc::channel();
+		let worker = thread::spawn(move || {
+			server.start_with_listener_until(listener, abort_rx, || {}).unwrap();
+			server.external_stop_requested()
+		});
+		let response = reqwest::blocking::Client::new()
+			.post(format!("http://{address}/stop"))
+			.timeout(Duration::from_secs(5))
+			.send();
+		if !response.as_ref().is_ok_and(|r| r.status().is_success()) {
+			let _ = abort.send(());
+		}
+		let response = response.expect("stop must not wait for a quick save from an exited Studio");
+		assert!(response.status().is_success(), "{:?}", response.text());
+		let message = response.text().unwrap();
+		assert!(worker.join().unwrap(), "the stop request must commit");
+		let _rebound = std::net::TcpListener::bind(address).unwrap();
+		assert!(message.contains("Studio exited"), "{message}");
+		assert!(message.contains("retained valid manifest"), "{message}");
+		assert_eq!(core.source_generation(), before);
+		assert!(core.has_valid_manifest_fallback());
+		assert!(!core.manifest_capture.lock().unwrap().as_ref().unwrap().worker_active);
+		core.stop_automatic_capture_monitor();
+		drop(core);
+		std::fs::remove_dir_all(directory).unwrap();
+	}
+
+	#[test]
+	fn studio_exit_cannot_claim_an_invalid_manifest() {
+		let (core, directory, _) = successful_capture_with_idle_monitor();
+		core.register_studio_exit_probe(|| Ok(true));
+		std::fs::remove_file(&core.manifest_path).unwrap();
+		let error = core.capture_before_shutdown().unwrap_err();
+		assert!(error.to_string().contains("no valid manifest"), "{error:#}");
+		assert!(!core.shutdown_capture_requested.load(Ordering::Acquire));
+		drop(core);
+		std::fs::remove_dir_all(directory).unwrap();
+	}
+
+	#[test]
+	fn live_or_unconfirmed_studio_still_requires_a_fresh_save() {
+		for uncertain in [false, true] {
+			let session = idle_quick_save_session("stop-not-exited", false);
+			session.core.register_studio_exit_probe(move || {
+				ensure!(!uncertain, "native lookup failed");
+				Ok(false)
+			});
+			let plugin = unchanged_studio_plugin(&session, true, Duration::ZERO);
+			let message = session.core.capture_before_shutdown().unwrap();
+			assert!(plugin.join().unwrap().quick_save_requested);
+			assert!(message.contains("Studio quick save"), "{message}");
+			session.core.stop_automatic_capture_monitor();
+			drop(session.core);
+			std::fs::remove_dir_all(session.directory).unwrap();
+		}
 	}
 
 	#[test]
@@ -1381,6 +1457,7 @@ impl Core {
 			playtest_stop: crate::quick_save::PlaytestStopSignal::default(),
 			shutdown_recovery_studio_generation: Mutex::new(None),
 			shutdown_coordinator: ShutdownCoordinator::new(),
+			studio_exit_probe: OnceLock::new(),
 			quick_save: Mutex::new(None),
 			quick_save_gate: Mutex::new(QuickSaveGate::Open),
 		})
@@ -1660,11 +1737,43 @@ impl Core {
 		Ok(())
 	}
 
+	pub(crate) fn register_studio_exit_probe(&self, probe: impl Fn() -> Result<bool> + Send + Sync + 'static) {
+		assert!(self.studio_exit_probe.set(Box::new(probe)).is_ok());
+	}
+
+	/// A crash leaves the plugin subscribed. Do not wait for a quick save or
+	/// change probe from a dead process, but finish staging any recovery the
+	/// monitor already accepted before checking the last committed manifest.
+	fn retain_after_studio_exit(&self) -> Result<Option<String>> {
+		let Some(probe) = self.studio_exit_probe.get() else {
+			return Ok(None);
+		};
+		match probe() {
+			Ok(true) => {}
+			Ok(false) => return Ok(None),
+			Err(error) => {
+				log::warn!("Could not confirm managed Studio exit; preserving normal capture: {error:#}");
+				return Ok(None);
+			}
+		}
+		self.drain_capture_worker(claim_idle_capture_cancel);
+		ensure!(
+			self.has_valid_manifest_fallback(),
+			"Managed Studio exited and no valid manifest is available to retain"
+		);
+		Ok(Some(
+			"Managed Studio exited; retained valid manifest without requesting a new save".to_owned(),
+		))
+	}
+
 	pub fn capture_before_shutdown(self: &Arc<Self>) -> Result<String> {
 		self.begin_explicit_capture();
 		self.shutdown_capture_requested.store(true, Ordering::Release);
 		let monitor_was_enabled = self.automatic_capture_enabled.swap(false, Ordering::AcqRel);
 		let result = self.shutdown_coordinator.execute_or_await(|| {
+			if let Some(message) = self.retain_after_studio_exit()? {
+				return Ok(message);
+			}
 			// Stop quick-saves whenever it can and never consults Studio's change
 			// generation for it: edits that never start a ChangeHistory recording
 			// leave that generation unchanged. Only without a quick save does stop
@@ -1990,13 +2099,17 @@ impl Core {
 
 	pub(crate) fn stop_automatic_capture_monitor(&self) {
 		self.automatic_capture_enabled.store(false, Ordering::Release);
+		self.drain_capture_worker(claim_capture_cancel);
+	}
+
+	fn drain_capture_worker(&self, cancel: fn(&AtomicU8) -> Result<()>) {
 		loop {
 			let worker_active = {
 				let mut capture = self.manifest_capture.lock().unwrap();
 				let Some(operation) = capture.as_mut().filter(|operation| operation.worker_active) else {
 					return;
 				};
-				if operation.state == "running" && claim_capture_cancel(&operation.phase).is_ok() {
+				if operation.state == "running" && cancel(&operation.phase).is_ok() {
 					operation.state = "failed".to_owned();
 					operation.message = Some("Automatic auto-recovery monitoring stopped".to_owned());
 				}

@@ -349,12 +349,20 @@ pub fn get_all() -> Result<HashMap<String, Session>> {
 }
 
 pub fn remove(session: &Session) -> Result<()> {
-	mutate_sessions(&util::get_carbon_dir()?, |sessions| {
-		let id = sessions
+	remove_in(&util::get_carbon_dir()?, session)
+}
+
+fn remove_in(directory: &Path, session: &Session) -> Result<()> {
+	mutate_sessions(directory, |sessions| {
+		// Both `stop --port` and serve's teardown retire this exact entry.
+		// A fast shutdown can let either one win, even before stop reads the response.
+		let Some(id) = sessions
 			.active_sessions
 			.iter()
-			.find_map(|(i, s)| if s == session { Some(i.clone()) } else { None })
-			.context("Session not found")?;
+			.find_map(|(id, candidate)| (candidate == session).then(|| id.clone()))
+		else {
+			return Ok(());
+		};
 
 		sessions.active_sessions.remove(&id);
 
@@ -727,11 +735,15 @@ mod tests {
 		register_in(&directory, Some("0".to_owned()), replacement.clone()).unwrap();
 
 		remove_matching_in(&directory, &snapshot).unwrap();
+		remove_in(&directory, &snapshot["0"]).unwrap();
 
 		assert_eq!(
 			get_sessions_in(&directory).unwrap().active_sessions.get("0"),
 			Some(&replacement)
 		);
+		remove_in(&directory, &replacement).unwrap();
+		remove_in(&directory, &replacement).unwrap();
+		assert!(get_sessions_in(&directory).unwrap().active_sessions.is_empty());
 		fs::remove_dir_all(directory).unwrap();
 	}
 
