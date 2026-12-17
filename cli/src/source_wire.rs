@@ -73,29 +73,43 @@ pub(crate) fn adapt_lighting_output_properties(class: &str, properties: &mut Ust
 	if class != "Lighting" {
 		return Ok(());
 	}
-	let Some(Variant::Attributes(attributes)) = properties.get(&Ustr::from("Attributes")) else {
-		return Ok(());
+	const VOXEL: u32 = 1;
+	const COMPATIBILITY: u32 = 2;
+	const ORIGINAL: &str = "RBX_OriginalTechnologyOnFileLoad";
+
+	// Compatibility is also the reflection default. Write its replacement
+	// explicitly, or each fresh place can prompt Studio to migrate it again.
+	let key = Ustr::from("Technology");
+	let mut technology = match properties.get(&key) {
+		Some(Variant::Enum(value)) => value.to_u32(),
+		Some(Variant::EnumItem(item)) => item.value,
+		None => VOXEL,
+		_ => anyhow::bail!("Lighting.Technology is not an enum"),
 	};
-	if !matches!(
-		attributes.get("RBX_LightingTechnologyUnifiedMigration"),
-		Some(Variant::Bool(true))
-	) {
-		return Ok(());
+	if technology == COMPATIBILITY {
+		technology = VOXEL;
 	}
-	let Some(original) = attributes.get("RBX_OriginalTechnologyOnFileLoad") else {
-		return Ok(());
-	};
-	let Variant::Int32(original) = original else {
-		anyhow::bail!("Lighting.RBX_OriginalTechnologyOnFileLoad is not an Int32");
-	};
-	ensure!(
-		*original >= 0,
-		"Lighting.RBX_OriginalTechnologyOnFileLoad cannot be negative"
-	);
-	properties.insert(
-		Ustr::from("Technology"),
-		Variant::Enum(Enum::from_u32(*original as u32)),
-	);
+	if let Some(Variant::Attributes(attributes)) = properties.get_mut(&Ustr::from("Attributes")) {
+		let unified = matches!(
+			attributes.get("RBX_LightingTechnologyUnifiedMigration"),
+			Some(Variant::Bool(true))
+		);
+		match attributes.get(ORIGINAL) {
+			// Never resurrect Compatibility from a previous Studio migration.
+			// Keep an explicitly selected newer technology across captures.
+			Some(Variant::Int32(original)) if *original == COMPATIBILITY as i32 => {
+				attributes.insert(ORIGINAL.to_owned(), Variant::Int32(technology.try_into()?));
+			}
+			Some(Variant::Int32(original)) if unified => {
+				ensure!(*original >= 0, "Lighting.{ORIGINAL} cannot be negative");
+				technology = *original as u32;
+			}
+			Some(_) if unified => anyhow::bail!("Lighting.{ORIGINAL} is not an Int32"),
+			_ => {}
+		}
+		attributes.remove("RBX_LightingCompatibilityMigrated");
+	}
+	properties.insert(key, Variant::Enum(Enum::from_u32(technology)));
 	Ok(())
 }
 
@@ -539,6 +553,62 @@ impl serde::Serialize for WireVariant<'_> {
 				variant.end()
 			}
 			value => serde::Serialize::serialize(value, serializer),
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn compatibility_lighting_without_migration_metadata_uses_voxel() {
+		let key = Ustr::from("Technology");
+		for technology in [
+			None,
+			Some(Variant::Enum(Enum::from_u32(2))),
+			Some(Variant::EnumItem(rbx_dom_weak::types::EnumItem {
+				ty: "Technology".to_owned(),
+				value: 2,
+			})),
+		] {
+			let mut properties = UstrMap::default();
+			if let Some(value) = technology {
+				properties.insert(key, value);
+			}
+			let original = properties.clone();
+			adapt_lighting_output_properties("Folder", &mut properties).unwrap();
+			assert_eq!(properties, original);
+			adapt_lighting_output_properties("Lighting", &mut properties).unwrap();
+			assert_eq!(properties[&key], Variant::Enum(Enum::from_u32(1)));
+		}
+	}
+
+	#[test]
+	fn compatibility_lighting_history_does_not_override_supported_settings() {
+		for technology in [1, 3, 4, 5] {
+			let attributes = Attributes::new()
+				.with("RBX_LightingTechnologyUnifiedMigration", true)
+				.with("RBX_OriginalTechnologyOnFileLoad", Variant::Int32(2))
+				.with("Custom", true);
+			let mut properties = UstrMap::from_iter([
+				(Ustr::from("Attributes"), Variant::Attributes(attributes.clone())),
+				(Ustr::from("Technology"), Variant::Enum(Enum::from_u32(technology))),
+				(Ustr::from("LightingStyle"), Variant::Enum(Enum::from_u32(0))),
+				(Ustr::from("PrioritizeLightingQuality"), Variant::Bool(true)),
+				(Ustr::from("Brightness"), Variant::Float32(2.5)),
+			]);
+			let mut expected = properties.clone();
+			expected.insert(
+				Ustr::from("Attributes"),
+				Variant::Attributes(
+					attributes.with("RBX_OriginalTechnologyOnFileLoad", Variant::Int32(technology as i32)),
+				),
+			);
+			adapt_lighting_output_properties("Lighting", &mut properties).unwrap();
+			assert_eq!(properties, expected);
+			adapt_lighting_output_properties("Lighting", &mut properties).unwrap();
+			assert_eq!(properties, expected);
 		}
 	}
 }

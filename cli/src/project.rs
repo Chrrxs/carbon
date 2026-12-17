@@ -43,7 +43,7 @@ const DATA_ARTIFACT: &str = "state.carbon";
 const TRANSACTION_VERSION: u32 = 1;
 // This is the cross-release compiled-output compatibility boundary. Bump it
 // whenever Carbon changes the meaning or binary encoding of a build output.
-const BUILD_CACHE_SCHEMA: u32 = 4;
+const BUILD_CACHE_SCHEMA: u32 = 5;
 
 #[derive(Clone, Debug)]
 struct Project {
@@ -6810,6 +6810,7 @@ mod tests {
 		.unwrap();
 		let mapped_ref = identity_ref(mapped_identity);
 		let mut lighting_attributes = Attributes::new();
+		lighting_attributes.insert("RBX_LightingCompatibilityMigrated".to_owned(), Variant::Bool(true));
 		lighting_attributes.insert("RBX_LightingTechnologyUnifiedMigration".to_owned(), Variant::Bool(true));
 		lighting_attributes.insert("RBX_OriginalTechnologyOnFileLoad".to_owned(), Variant::Int32(2));
 		let mut studio = empty_studio_snapshot();
@@ -6861,6 +6862,52 @@ mod tests {
 		]);
 		install_data_store(project_path, &studio, "Game").unwrap();
 		mapped_ref
+	}
+
+	#[test]
+	fn builds_do_not_replay_compatibility_lighting_migration() {
+		let root = temp("lighting-migration");
+		let project = root.join("game.carbon.json");
+		install_build_parity_fixture(&project);
+		let artifact = data_artifact(&project).unwrap();
+		let before = fs::read(&artifact).unwrap();
+		let contract = WorktreeContract {
+			endpoint: "http://127.0.0.1:34872".to_owned(),
+			project: "Game".to_owned(),
+			worktree_id: "lighting-test".to_owned(),
+			session_token: "lighting-test-session".to_owned(),
+			identity_exclusions: HashSet::new(),
+		};
+
+		for worktree in [None, Some(&contract)] {
+			let output = root.join("place.rbxl");
+			compile(&project, &output, worktree).unwrap();
+			let place = rbx_binary::from_reader_with_database(
+				BufReader::new(File::open(output).unwrap()),
+				util::get_reflection_database(),
+			)
+			.unwrap();
+			let lighting = place.descendants().find(|node| node.class == "Lighting").unwrap();
+			assert_eq!(
+				lighting.properties[&Ustr::from("Technology")],
+				Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)),
+				"Studio must load Voxel, not the obsolete Compatibility technology"
+			);
+			let Variant::Attributes(attributes) = &lighting.properties[&Ustr::from("Attributes")] else {
+				panic!("missing Lighting attributes");
+			};
+			assert_eq!(attributes.get("RBX_LightingCompatibilityMigrated"), None);
+			assert_eq!(
+				attributes.get("RBX_OriginalTechnologyOnFileLoad"),
+				Some(&Variant::Int32(1))
+			);
+			assert_eq!(
+				attributes.get("RBX_LightingTechnologyUnifiedMigration"),
+				Some(&Variant::Bool(true))
+			);
+		}
+		assert_eq!(fs::read(artifact).unwrap(), before);
+		fs::remove_dir_all(root).unwrap();
 	}
 
 	#[test]

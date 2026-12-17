@@ -102,6 +102,12 @@ fn bind_serve_listener(requested: Option<u16>, preferred: u16, scan: bool) -> Re
 	anyhow::bail!("no loopback port is available at or above {preferred}")
 }
 
+fn studio_endpoint(port: u16) -> String {
+	// Studio's HttpService accepts localhost but rejects the numeric
+	// loopback address. Keep the listener bound to IPv4 loopback only.
+	server::format_address("localhost", port)
+}
+
 fn temporary_build_path() -> Result<PathBuf> {
 	if let Some(name) = std::env::var_os(QUALIFICATION_STUDIO_NAME) {
 		let name = PathBuf::from(name);
@@ -365,7 +371,7 @@ impl Serve {
 		}
 
 		let (listener, port) = bind_serve_listener(self.port, preferred_port, scan_ports)?;
-		let endpoint = server::format_address(SERVE_HOST, port);
+		let endpoint = studio_endpoint(port);
 		let worktree_id = uuid::Uuid::new_v4().simple().to_string();
 		let session_token = uuid::Uuid::new_v4().simple().to_string();
 		let contract = artifact_store::WorktreeContract {
@@ -836,6 +842,14 @@ mod tests {
 	}
 
 	#[test]
+	fn studio_endpoint_uses_localhost_on_the_bound_loopback_port() {
+		let (listener, port) = bind_serve_listener(Some(0), 8000, false).unwrap();
+		let bound = listener.local_addr().unwrap();
+		assert_eq!(bound.ip(), std::net::Ipv4Addr::LOCALHOST);
+		assert_eq!(studio_endpoint(port), format!("http://localhost:{}", bound.port()));
+	}
+
+	#[test]
 	fn parallel_serve_leases_another_port_when_the_preferred_port_is_busy() {
 		let occupied = TcpListener::bind((SERVE_HOST, 0)).unwrap();
 		let preferred = occupied.local_addr().unwrap().port();
@@ -871,7 +885,7 @@ mod tests {
 		let first_output = root.join("first.rbxl");
 		let second_output = root.join("second.rbxl");
 		let first_contract = artifact_store::WorktreeContract {
-			endpoint: "http://127.0.0.1:8000".to_owned(),
+			endpoint: studio_endpoint(8000),
 			project: "ServeCache".to_owned(),
 			worktree_id: "serve-cache-first".to_owned(),
 			session_token: "serve-cache-first".to_owned(),
