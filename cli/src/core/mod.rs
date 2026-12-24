@@ -489,6 +489,7 @@ mod manifest_capture_retry_tests {
 			.expect("the reopened Studio must replace the client of the exited one");
 		assert!(!session.core.queue().is_subscribed(7));
 		assert!(session.core.queue().is_subscribed(8));
+		begin_monitor_capture(&session);
 
 		let plugin = unchanged_studio_client(&session, 8, true, Duration::ZERO);
 		let message = session.core.capture_before_shutdown().unwrap();
@@ -945,27 +946,30 @@ mod manifest_capture_retry_tests {
 		if unchanged_place {
 			stamp_studio_change_generation(&served_place, "studio-clean-1");
 		}
-		let monitor = core
-			.begin_manifest_capture_internal(
-				ManifestCaptureSource {
-					sources: vec![
-						crate::recovery::RecoverySource::served_place(served_place.clone()).unwrap(),
-						core.quick_save_staging_source().unwrap().unwrap(),
-					],
-					started_at: SystemTime::now(),
-				},
-				false,
-				None,
-			)
-			.unwrap();
-		assert_eq!(monitor.state, "running");
-		QuickSaveSession {
+		let session = QuickSaveSession {
 			core,
 			directory,
 			served_place,
 			quick_save_file,
 			watched,
-		}
+		};
+		begin_monitor_capture(&session);
+		session
+	}
+
+	/// Start the capture a connected Studio's automatic monitor waits in,
+	/// without the host's own AutoSaves directory.
+	fn begin_monitor_capture(session: &QuickSaveSession) {
+		let sources = vec![
+			crate::recovery::RecoverySource::served_place(session.served_place.clone()).unwrap(),
+			session.core.quick_save_staging_source().unwrap().unwrap(),
+		];
+		let started_at = SystemTime::now();
+		let monitor = session
+			.core
+			.begin_manifest_capture_internal(ManifestCaptureSource { sources, started_at }, false, None)
+			.unwrap();
+		assert_eq!(monitor.state, "running");
 	}
 
 	#[derive(Debug, Default)]
@@ -1015,7 +1019,8 @@ mod manifest_capture_retry_tests {
 						report.quick_save_requested = true;
 						if can_quick_save {
 							thread::sleep(save_delay);
-							std::fs::copy(&served_place, &quick_save_file).unwrap();
+							// Studio writes a new file. A copy keeps the old modification time on Windows.
+							std::fs::write(&quick_save_file, std::fs::read(&served_place).unwrap()).unwrap();
 							return report;
 						}
 						core.report_studio_quick_save_failure(
