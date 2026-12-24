@@ -202,6 +202,7 @@ impl ShutdownCoordinator {
 
 const AUTOMATIC_CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const STUDIO_CHANGE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const CAPTURE_MONITOR_END_TIMEOUT: Duration = Duration::from_secs(10);
 const PROJECT_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const PROJECT_SYNC_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -466,6 +467,59 @@ mod manifest_capture_retry_tests {
 		core.stop_automatic_capture_monitor();
 		drop(core);
 		std::fs::remove_dir_all(directory).unwrap();
+	}
+
+	fn studio_route(session: &str) -> Option<queue::StudioRoute> {
+		Some(queue::StudioRoute {
+			studio_session_id: session.to_owned(),
+			instance_id: format!("anon:{session}"),
+		})
+	}
+
+	#[test]
+	fn a_studio_reopened_after_an_update_takes_over_and_stop_saves_its_edits() {
+		let session = idle_quick_save_session("studio-update-restart", false);
+		// Studio closed itself to update. The old plugin never unsubscribed.
+		session.core.register_studio_exit_probe(|| Ok(true));
+		assert!(session.core.queue().is_subscribed(7));
+
+		session
+			.core
+			.subscribe_studio(8, "IdleQuickSave", studio_route("updated-studio"))
+			.expect("the reopened Studio must replace the client of the exited one");
+		assert!(!session.core.queue().is_subscribed(7));
+		assert!(session.core.queue().is_subscribed(8));
+
+		let plugin = unchanged_studio_client(&session, 8, true, Duration::ZERO);
+		let message = session.core.capture_before_shutdown().unwrap();
+		session.core.stop_automatic_capture_monitor();
+		assert!(message.contains("Studio quick save"), "{message}");
+		assert!(plugin.join().unwrap().quick_save_requested);
+		drop(session.core);
+		std::fs::remove_dir_all(session.directory).unwrap();
+	}
+
+	#[test]
+	fn a_second_studio_cannot_replace_a_client_that_is_still_in_use() {
+		for (exited, answers) in [(Some(false), false), (None, false), (Some(true), true)] {
+			let session = idle_quick_save_session("studio-in-use", false);
+			session
+				.core
+				.register_studio_exit_probe(move || exited.context("native lookup failed"));
+			let plugin = answers.then(|| acknowledge_studio_probe(Arc::clone(&session.core), "studio-clean-1"));
+
+			let refused = session
+				.core
+				.subscribe_studio(8, "IdleQuickSave", studio_route("second-studio"));
+			assert!(refused.is_err(), "exited {exited:?}, answers {answers}");
+			assert!(session.core.queue().is_subscribed(7));
+			if let Some(plugin) = plugin {
+				plugin.join().unwrap();
+			}
+			session.core.stop_automatic_capture_monitor();
+			drop(session.core);
+			std::fs::remove_dir_all(session.directory).unwrap();
+		}
 	}
 
 	#[test]
@@ -928,6 +982,15 @@ mod manifest_capture_retry_tests {
 		can_quick_save: bool,
 		save_delay: Duration,
 	) -> thread::JoinHandle<PluginReport> {
+		unchanged_studio_client(session, 7, can_quick_save, save_delay)
+	}
+
+	fn unchanged_studio_client(
+		session: &QuickSaveSession,
+		client_id: u32,
+		can_quick_save: bool,
+		save_delay: Duration,
+	) -> thread::JoinHandle<PluginReport> {
 		let core = Arc::clone(&session.core);
 		let served_place = session.served_place.clone();
 		let quick_save_file = session.quick_save_file.clone();
@@ -935,10 +998,14 @@ mod manifest_capture_retry_tests {
 			let mut report = PluginReport::default();
 			let deadline = Instant::now() + Duration::from_secs(30);
 			while Instant::now() < deadline {
-				match core.queue().get_timeout(7).unwrap() {
+				match core.queue().get_timeout(client_id).unwrap() {
 					Some(crate::server::Message::StudioChangeProbe(probe)) => {
-						core.acknowledge_studio_change_generation(7, &probe.request_id, "studio-clean-1".to_owned())
-							.unwrap();
+						core.acknowledge_studio_change_generation(
+							client_id,
+							&probe.request_id,
+							"studio-clean-1".to_owned(),
+						)
+						.unwrap();
 						report.probed = true;
 						if report.quick_save_requested {
 							return report;
@@ -952,7 +1019,7 @@ mod manifest_capture_retry_tests {
 							return report;
 						}
 						core.report_studio_quick_save_failure(
-							7,
+							client_id,
 							&request.token,
 							"Studio is already running a test session".to_owned(),
 						)
@@ -1741,15 +1808,68 @@ impl Core {
 		assert!(self.studio_exit_probe.set(Box::new(probe)).is_ok());
 	}
 
+	/// Connect a Studio client. Studio installs an update by closing itself and
+	/// reopening its place in the new build, and a crashed Studio is reopened by
+	/// hand. Neither unsubscribes the old client, so release it first.
+	pub(crate) fn subscribe_studio(
+		&self,
+		client_id: u32,
+		name: &str,
+		studio_route: Option<queue::StudioRoute>,
+	) -> Result<()> {
+		if let Ok(previous) = self.queue.single_listener_id() {
+			if previous != client_id && self.managed_studio_exited() && !self.studio_answers(previous) {
+				self.release_studio_client(previous);
+			}
+		}
+		self.queue.subscribe(client_id, name, studio_route)
+	}
+
+	fn managed_studio_exited(&self) -> bool {
+		self.studio_exit_probe
+			.get()
+			.is_some_and(|probe| matches!(probe(), Ok(true)))
+	}
+
+	/// Whether a connected Studio client still responds. An inconclusive probe
+	/// counts as an answer, so a client that may be alive is never dropped.
+	fn studio_answers(&self, client_id: u32) -> bool {
+		!self.queue.is_backed_up(client_id) && !matches!(self.probe_studio_change_generation(client_id), Ok(None))
+	}
+
+	/// Drop the client of an exited Studio and let the capture and monitor
+	/// waiting on it end, so the next client starts its own instead of joining
+	/// a cancelled one.
+	fn release_studio_client(&self, client_id: u32) {
+		if self.queue.unsubscribe(client_id).is_err() {
+			return;
+		}
+		crate::carbon_info!("The Studio this session started has exited; connecting the Studio that replaced it");
+		self.drain_capture_worker(claim_idle_capture_cancel);
+		let deadline = Instant::now() + CAPTURE_MONITOR_END_TIMEOUT;
+		while self.automatic_capture_enabled.load(Ordering::Acquire) && Instant::now() < deadline {
+			thread::sleep(Duration::from_millis(25));
+		}
+	}
+
 	/// A crash leaves the plugin subscribed. Do not wait for a quick save or
 	/// change probe from a dead process, but finish staging any recovery the
 	/// monitor already accepted before checking the last committed manifest.
+	/// A Studio that replaced the exited one still holds edits to save.
 	fn retain_after_studio_exit(&self) -> Result<Option<String>> {
 		let Some(probe) = self.studio_exit_probe.get() else {
 			return Ok(None);
 		};
 		match probe() {
-			Ok(true) => {}
+			Ok(true) => {
+				if self
+					.queue
+					.single_listener_id()
+					.is_ok_and(|client_id| self.studio_answers(client_id))
+				{
+					return Ok(None);
+				}
+			}
 			Ok(false) => return Ok(None),
 			Err(error) => {
 				log::warn!("Could not confirm managed Studio exit; preserving normal capture: {error:#}");

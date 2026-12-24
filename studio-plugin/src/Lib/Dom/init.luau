@@ -19,17 +19,8 @@ local PropertyDescriptor = require(script.PropertyDescriptor)
 local ProtectedProperties = require(script.ProtectedProperties)
 local LiveReflection = require(script.LiveReflection)
 
-local function reflectionVersion(): string
-	return table.concat(getDatabase().Version, ".")
-end
-
-local function applyReflection(version: { number }, apiDump: string | { [string]: any }, studioVersion: string)
+local function applyReflection(version: { number }, apiDump: string | { [string]: any })
 	assert(type(version) == "table" and #version == 4, "reflection version must be a four-component array")
-	local expectedVersion = table.concat(version, ".")
-	assert(
-		studioVersion == expectedVersion,
-		`Unsupported Studio reflection version {studioVersion}; this Carbon plugin requires exactly {expectedVersion}`
-	)
 
 	local api: { [string]: any }
 	if type(apiDump) == "string" then
@@ -55,14 +46,6 @@ local function applyReflection(version: { number }, apiDump: string | { [string]
 	reflectionInitialized = true
 	table.clear(defaultPropertiesCache)
 	return result
-end
-
-local function assertReflectionVersion(studioVersion: string)
-	local expected = reflectionVersion()
-	assert(
-		studioVersion == expected,
-		`Unsupported Studio reflection version {studioVersion}; this Carbon plugin requires exactly {expected}`
-	)
 end
 
 local function findCanonicalPropertyDescriptor(className, propertyName)
@@ -328,8 +311,6 @@ return {
 	getDefaultProperties = getDefaultProperties,
 	getRefProperties = getRefProperties,
 	getProtectedSerializedProperties = getProtectedSerializedProperties,
-	reflectionVersion = reflectionVersion,
-	assertReflectionVersion = assertReflectionVersion,
 	applyReflection = applyReflection,
 	isRawType = function(_dataType)
 		return false

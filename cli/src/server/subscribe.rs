@@ -1,5 +1,5 @@
 use actix_msgpack::MsgPack;
-use actix_web::{post, web::Data, HttpResponse, Responder};
+use actix_web::{post, web, web::Data, HttpResponse, Responder};
 use log::trace;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -33,11 +33,13 @@ async fn main(request: MsgPack<Request>, core: Data<Arc<Core>>) -> impl Responde
 		}),
 		_ => None,
 	};
-	let subscribed = core.queue().subscribe(request.client_id, &request.name, studio_route);
+	let core = Arc::clone(core.get_ref());
+	// Checking whether an earlier Studio is gone waits for its process and plugin.
+	let subscribed = web::block(move || core.subscribe_studio(request.client_id, &request.name, studio_route)).await;
 
-	if subscribed.is_ok() {
-		HttpResponse::Ok().body("Subscribed successfully")
-	} else {
-		HttpResponse::BadRequest().body("Already subscribed")
+	match subscribed {
+		Ok(Ok(())) => HttpResponse::Ok().body("Subscribed successfully"),
+		Ok(Err(_)) => HttpResponse::BadRequest().body("Already subscribed"),
+		Err(error) => HttpResponse::InternalServerError().body(error.to_string()),
 	}
 }

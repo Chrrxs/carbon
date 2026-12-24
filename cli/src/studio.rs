@@ -711,13 +711,11 @@ pub(crate) fn parse_version(raw: &str) -> Result<(String, [u32; 4])> {
 		parts[2].parse().context("invalid version component 2")?,
 		parts[3].parse().context("invalid version component 3")?,
 	];
-	Ok((
-		format!(
-			"{}.{}.{}.{}",
-			components[0], components[1], components[2], components[3]
-		),
-		components,
-	))
+	Ok((format_version(components), components))
+}
+
+pub(crate) fn format_version(version: [u32; 4]) -> String {
+	version.map(|component| component.to_string()).join(".")
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -761,6 +759,67 @@ fn studio_info_at(executable: PathBuf, raw_version: &str) -> Result<StudioInfo> 
 	})
 }
 
+/// Every Studio executable installed on the Windows host with its raw file
+/// version, most recently written first.
+#[cfg(target_os = "linux")]
+fn windows_host_studios() -> Result<Vec<(String, String)>> {
+	let output = powershell_command()?
+		.args([
+			"-NoProfile",
+			"-NonInteractive",
+			"-Command",
+			r#"Get-ChildItem "$env:LOCALAPPDATA/Roblox/Versions/*/RobloxStudioBeta.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | ForEach-Object { $_.FullName + [char]9 + $_.VersionInfo.FileVersion }; exit 0"#,
+		])
+		.output()
+		.context("failed to locate Roblox Studio through PowerShell")?;
+	ensure!(
+		output.status.success(),
+		"failed to locate Roblox Studio through PowerShell: {}",
+		String::from_utf8_lossy(&output.stderr).trim()
+	);
+	String::from_utf8(output.stdout)?
+		.lines()
+		.map(str::trim)
+		.filter(|line| !line.is_empty())
+		.map(|line| {
+			let (native, raw_version) = line.split_once('\t').context("missing Studio file version")?;
+			Ok((native.to_owned(), raw_version.to_owned()))
+		})
+		.collect()
+}
+
+#[cfg(target_os = "linux")]
+fn windows_host_studio_info(native: &str, raw_version: &str) -> Result<StudioInfo> {
+	let translated = Command::new("wslpath")
+		.args(["-u", native])
+		.output()
+		.context("failed to translate Roblox Studio path")?;
+	ensure!(translated.status.success(), "failed to translate Roblox Studio path");
+	studio_info_at(PathBuf::from(String::from_utf8(translated.stdout)?.trim()), raw_version)
+}
+
+/// The installed Studio with exactly `version`. Several versions can be
+/// installed at once, and the one that connects need not be the default.
+pub(crate) fn installed_studio_with_version(version: [u32; 4]) -> Result<StudioInfo> {
+	let default = get_studio_info()?;
+	if default.version_components == version {
+		return Ok(default);
+	}
+	#[cfg(target_os = "linux")]
+	if wine_host()?.is_none() {
+		for (native, raw_version) in windows_host_studios()? {
+			if parse_version(&raw_version).is_ok_and(|(_, components)| components == version) {
+				return windows_host_studio_info(&native, &raw_version);
+			}
+		}
+	}
+	anyhow::bail!(
+		"Roblox Studio {} is not installed; found {}",
+		format_version(version),
+		default.version_text
+	)
+}
+
 pub fn get_studio_info() -> Result<StudioInfo> {
 	let configured = std::env::var_os("ROBLOX_STUDIO_EXE").map(PathBuf::from);
 	if let Some(executable) = configured.as_ref() {
@@ -797,39 +856,9 @@ pub fn get_studio_info() -> Result<StudioInfo> {
 			std::env::var_os("WSL_DISTRO_NAME").is_some(),
 			"automatic Studio discovery on Linux requires WSL"
 		);
-		let output = powershell_command()?
-			.args([
-				"-NoProfile",
-				"-NonInteractive",
-				"-Command",
-				r#"$studio = Get-ChildItem "$env:LOCALAPPDATA/Roblox/Versions/*/RobloxStudioBeta.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1; if ($null -eq $studio) { exit 3 }; Write-Output ($studio.FullName + [char]9 + $studio.VersionInfo.FileVersion)"#,
-			])
-			.output()
-			.context("failed to locate Roblox Studio through PowerShell")?;
-		ensure!(output.status.success(), "Roblox Studio is not installed");
-		let stdout = String::from_utf8(output.stdout)?;
-		let mut parts = stdout.trim().split('\t');
-		let native = parts.next().context("missing Studio executable path")?;
-		let raw_version = parts.next().context("missing Studio file version")?;
-		let translated = Command::new("wslpath")
-			.args(["-u", native])
-			.output()
-			.context("failed to translate Roblox Studio path")?;
-		ensure!(translated.status.success(), "failed to translate Roblox Studio path");
-		let executable = PathBuf::from(String::from_utf8(translated.stdout)?.trim());
-		let build_id = executable
-			.parent()
-			.and_then(Path::file_name)
-			.and_then(|name| name.to_str())
-			.unwrap_or("latest")
-			.to_owned();
-		let (version_text, version_components) = parse_version(raw_version)?;
-		Ok(StudioInfo {
-			executable,
-			version_text,
-			version_components,
-			build_id,
-		})
+		let studios = windows_host_studios()?;
+		let (native, raw_version) = studios.first().context("Roblox Studio is not installed")?;
+		windows_host_studio_info(native, raw_version)
 	}
 
 	#[cfg(target_os = "windows")]

@@ -230,6 +230,13 @@ impl Queue {
 		read!(self.listeners).iter().any(|listener| listener.id == id)
 	}
 
+	/// Whether the client left so many messages unread that another would block.
+	pub fn is_backed_up(&self, id: u32) -> bool {
+		read!(self.queues)
+			.get(&id)
+			.is_some_and(|channel| channel.sender.is_full())
+	}
+
 	pub fn has_subscribers(&self) -> bool {
 		!read!(self.listeners).is_empty()
 	}

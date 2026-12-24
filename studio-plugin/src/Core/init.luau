@@ -74,10 +74,12 @@ function Core:run(): Promise.Promise
 		self.status = Core.Status.Connecting
 
 		Log.trace("Fetching live reflection..")
+		-- selene: allow(undefined_variable)
+		local studioVersion = version()
 		local reflection
 		if self.expectedWorktree then
 			local success, result = BoundedRetry.run(function()
-				return self.client:fetchReflection():expect()
+				return self.client:fetchReflection(studioVersion):expect()
 			end, function(delay)
 				task.wait(delay)
 			end)
@@ -86,7 +88,7 @@ function Core:run(): Promise.Promise
 			end
 			reflection = result
 		else
-			reflection = self.client:fetchReflection():expect()
+			reflection = self.client:fetchReflection(studioVersion):expect()
 		end
 		if
 			type(reflection) ~= "table"
@@ -95,10 +97,8 @@ function Core:run(): Promise.Promise
 		then
 			return reject(Error.new(Error.Unknown, "Invalid reflection data received from server"))
 		end
-		-- selene: allow(undefined_variable)
-		local studioVersion = version()
 		local applySuccess, applyError = pcall(function()
-			local result = Dom.applyReflection(reflection.version, reflection.apiDump, studioVersion)
+			local result = Dom.applyReflection(reflection.version, reflection.apiDump)
 			local skippedProperties = {}
 			for propertyName, dataType in result.skippedProperties do
 				table.insert(skippedProperties, `{propertyName} ({dataType})`)
@@ -117,7 +117,15 @@ function Core:run(): Promise.Promise
 			return reject(Error.new(Error.Unknown, `Failed to apply live reflection database: {tostring(applyError)}`))
 		end
 
-		Dom.assertReflectionVersion(studioVersion)
+		local reflectedVersion = table.concat(reflection.version, ".")
+		if reflectedVersion ~= studioVersion then
+			-- Neighbouring releases differ by a few members, which the per-property
+			-- reads and writes already tolerate, so connect instead of refusing.
+			Log.warn(
+				`Carbon could not read the API of Studio {studioVersion} and is using {reflectedVersion}.`,
+				"Classes and properties added or changed in between may not sync."
+			)
+		end
 		Log.trace("Fetching server details..")
 		local project = self.client:fetchDetails():expect()
 		self:__verifyProject(project):expect()

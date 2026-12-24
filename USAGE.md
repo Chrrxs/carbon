@@ -341,6 +341,19 @@ retains the last valid manifest instead of waiting for a new save. A stale
 plugin subscription does not keep the port open. A lost broker connection
 alone is not proof of process exit.
 
+Studio installs an update by closing itself and reopening the served place in
+the new build. `carbon serve` keeps running: once the original process has
+exited, the reopened Studio takes over the session, and `carbon stop` saves its
+edits as usual. Carbon did not start that Studio, so it stays open after
+`carbon stop`. The same applies when you reopen the place after a crash. If
+source was captured or synced since that copy of the place was saved, the
+plugin refuses it; restart `carbon serve` instead.
+
+The plugin reads properties through the API of the Studio it runs in, whichever
+version that is. `serve` exports an unfamiliar build's API when it first
+connects. If it cannot, the plugin connects with the API `serve` started with
+and warns that newer properties may not sync.
+
 Pressing Ctrl+C in the `carbon serve` terminal follows the same default
 shutdown path. A second Ctrl+C forces cleanup.
 

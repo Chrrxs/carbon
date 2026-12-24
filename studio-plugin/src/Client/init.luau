@@ -145,10 +145,12 @@ function Client:getUrl(endpoint: string?): string
 	return `http://{self.host}:{self.port}/{endpoint or ""}`
 end
 
-function Client:fetchReflection(): Promise.TypedPromise<{ version: { number }, apiDump: string }>
+-- Studio updates itself, so it may not be the build `serve` started with. Name
+-- this one so the server can answer with its own API.
+function Client:fetchReflection(studioVersion: string): Promise.TypedPromise<{ version: { number }, apiDump: string }>
 	Log.trace("Client request: reflection")
 
-	local url = self:getUrl("reflection")
+	local url = self:getUrl(`reflection?studioVersion={studioVersion}`)
 
 	return Http.get(url):andThen(function(response)
 		return response:decode()

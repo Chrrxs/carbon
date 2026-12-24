@@ -281,6 +281,16 @@ fn await_plugin_attestation(
 	}
 }
 
+/// Whether the managed Studio left the route its launch was completed with. A
+/// Studio that replaced it, after an update or a crash, has a route of its own.
+fn managed_route_changed(
+	final_instance_id: Option<&str>,
+	instance_id: &str,
+	managed_studio_exited: impl FnOnce() -> Result<bool>,
+) -> bool {
+	final_instance_id.is_some_and(|expected| expected != instance_id) && !managed_studio_exited().unwrap_or(false)
+}
+
 fn persist_served_studio_domain(project_path: &Path, cleanup_paths: &ServeCleanupPaths) -> Result<()> {
 	let materialized = project::materialize(project_path).context("failed to materialize served project topology")?;
 	cleanup_paths.register_composite(materialized.directory.clone());
@@ -569,12 +579,12 @@ impl Serve {
 			let refreshed_final_instance_id = Arc::clone(&final_instance_id);
 			let refreshed_failure = Arc::clone(&readiness_failure);
 			let refreshed_control = control_sender.clone();
+			let refreshed_studio = managed_studio.clone();
 			core.queue().on_studio_route_refresh(move |route| {
-				if refreshed_final_instance_id
-					.lock()
-					.as_deref()
-					.is_some_and(|instance_id| instance_id != route.instance_id)
-				{
+				let final_instance_id = refreshed_final_instance_id.lock().clone();
+				if managed_route_changed(final_instance_id.as_deref(), &route.instance_id, || {
+					refreshed_studio.has_exited()
+				}) {
 					let message = format!(
 						"connected Studio changed its MCP route to {} after managed lifecycle completion",
 						route.instance_id
@@ -813,6 +823,18 @@ mod tests {
 			format!("{error:#}"),
 			"failed to launch the managed Roblox Studio place: synthetic broker failure"
 		);
+	}
+
+	#[test]
+	fn only_the_managed_studio_must_keep_its_final_route() {
+		let exited = || Ok(true);
+		let running = || Ok(false);
+		let unknown = || anyhow::bail!("native lookup failed");
+		assert!(managed_route_changed(Some("anon:first"), "anon:second", running));
+		assert!(managed_route_changed(Some("anon:first"), "anon:second", unknown));
+		assert!(!managed_route_changed(Some("anon:first"), "anon:second", exited));
+		assert!(!managed_route_changed(Some("anon:first"), "anon:first", running));
+		assert!(!managed_route_changed(None, "anon:second", running));
 	}
 
 	#[test]

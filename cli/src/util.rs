@@ -9,10 +9,11 @@ use rbx_reflection::{
 };
 use serde::Deserialize;
 use std::{
+	collections::BTreeMap,
 	env, fs,
 	path::PathBuf,
 	process::Command,
-	sync::{Mutex, OnceLock},
+	sync::{Arc, Mutex, OnceLock},
 };
 
 use crate::studio;
@@ -1349,9 +1350,18 @@ fn get_or_fetch_api_dump(studio_info: &studio::StudioInfo) -> Result<(String, Ap
 pub struct ReflectionSnapshot {
 	pub version: [u32; 4],
 	pub studio_dir: PathBuf,
-	pub api_dump: String,
+	pub api_dump: Arc<str>,
 	pub database: ReflectionDatabase<'static>,
 }
+
+/// The API dump a connecting Studio builds its property schema from.
+pub(crate) struct StudioApi {
+	pub(crate) version: [u32; 4],
+	pub(crate) dump: Arc<str>,
+}
+
+/// API dumps of connected Studios other than the build this process started with.
+static OTHER_STUDIO_APIS: Mutex<BTreeMap<[u32; 4], Arc<str>>> = Mutex::new(BTreeMap::new());
 
 static LIVE_SNAPSHOT: OnceLock<ReflectionSnapshot> = OnceLock::new();
 static REFLECTION_INIT_LOCK: Mutex<()> = Mutex::new(());
@@ -1395,7 +1405,7 @@ pub fn init_reflection() -> Result<&'static ReflectionSnapshot> {
 	let snapshot = ReflectionSnapshot {
 		version: studio_info.version_components,
 		studio_dir,
-		api_dump,
+		api_dump: api_dump.into(),
 		database,
 	};
 	LIVE_SNAPSHOT
@@ -1426,7 +1436,7 @@ pub fn init_reflection_from_json(api_json: &str, version: [u32; 4]) -> Result<&'
 	let snapshot = ReflectionSnapshot {
 		version,
 		studio_dir: PathBuf::new(),
-		api_dump: api_json.to_string(),
+		api_dump: api_json.into(),
 		database,
 	};
 	let _ = LIVE_SNAPSHOT.set(snapshot);
@@ -1440,6 +1450,58 @@ pub fn get_reflection_snapshot() -> &'static ReflectionSnapshot {
 		snapshot
 	} else {
 		init_reflection().expect("failed to initialize live reflection snapshot")
+	}
+}
+
+/// The API of the Studio that is connecting. Studio updates itself and reopens
+/// its place in the new build, so that need not be the build this process
+/// started with. Without the exact build, the nearest known API is this
+/// process's own.
+pub(crate) fn studio_api(studio_version: Option<[u32; 4]>) -> StudioApi {
+	let snapshot = get_reflection_snapshot();
+	let mut others = OTHER_STUDIO_APIS
+		.lock()
+		.unwrap_or_else(|poisoned| poisoned.into_inner());
+	resolve_studio_api(
+		StudioApi {
+			version: snapshot.version,
+			dump: Arc::clone(&snapshot.api_dump),
+		},
+		&mut others,
+		studio_version,
+		|version| {
+			let studio = studio::installed_studio_with_version(version)?;
+			Ok(get_or_fetch_api_dump(&studio)?.0.into())
+		},
+	)
+}
+
+fn resolve_studio_api(
+	served: StudioApi,
+	others: &mut BTreeMap<[u32; 4], Arc<str>>,
+	studio_version: Option<[u32; 4]>,
+	export: impl FnOnce([u32; 4]) -> Result<Arc<str>>,
+) -> StudioApi {
+	let Some(version) = studio_version.filter(|version| *version != served.version) else {
+		return served;
+	};
+	if let Some(dump) = others.get(&version) {
+		return StudioApi {
+			version,
+			dump: Arc::clone(dump),
+		};
+	}
+	let (studio, started) = (studio::format_version(version), studio::format_version(served.version));
+	match export(version) {
+		Ok(dump) => {
+			crate::carbon_info!("Studio {studio} connected to a session started with {started}; using its own API");
+			others.insert(version, Arc::clone(&dump));
+			StudioApi { version, dump }
+		}
+		Err(error) => {
+			crate::carbon_warn!("Could not read the API of Studio {studio}; using {started} instead: {error:#}");
+			served
+		}
 	}
 }
 
@@ -1528,6 +1590,38 @@ pub fn try_get_reflection_database() -> Option<&'static ReflectionDatabase<'stat
 mod tests {
 	use super::*;
 	use rbx_reflection::{DataType, PropertyKind, PropertySerialization};
+
+	#[test]
+	fn a_connecting_studio_receives_the_api_of_its_own_build() {
+		const STARTED: [u32; 4] = [0, 751, 0, 7511598];
+		const UPDATED: [u32; 4] = [0, 752, 400, 7521760];
+		let served = || StudioApi {
+			version: STARTED,
+			dump: "started".into(),
+		};
+		let unused = |_| -> Result<Arc<str>> { panic!("this build's API is already known") };
+		let mut others = BTreeMap::new();
+
+		for same in [None, Some(STARTED)] {
+			let api = resolve_studio_api(served(), &mut others, same, unused);
+			assert_eq!((api.version, &*api.dump), (STARTED, "started"));
+		}
+
+		let api = resolve_studio_api(served(), &mut others, Some(UPDATED), |version| {
+			assert_eq!(version, UPDATED);
+			Ok("updated".into())
+		});
+		assert_eq!((api.version, &*api.dump), (UPDATED, "updated"));
+		let api = resolve_studio_api(served(), &mut others, Some(UPDATED), unused);
+		assert_eq!((api.version, &*api.dump), (UPDATED, "updated"));
+
+		// A build Carbon cannot inspect still connects, with the nearest known API.
+		let api = resolve_studio_api(served(), &mut others, Some([0, 999, 0, 1]), |_| {
+			anyhow::bail!("not installed")
+		});
+		assert_eq!((api.version, &*api.dump), (STARTED, "started"));
+		assert!(!others.contains_key(&[0, 999, 0, 1]), "a failed export must be retried");
+	}
 	use std::time::{SystemTime, UNIX_EPOCH};
 
 	#[test]
