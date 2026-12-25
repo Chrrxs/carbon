@@ -458,7 +458,16 @@ mod manifest_capture_retry_tests {
 		assert!(response.status().is_success(), "{:?}", response.text());
 		let message = response.text().unwrap();
 		assert!(worker.join().unwrap(), "the stop request must commit");
-		let _rebound = std::net::TcpListener::bind(address).unwrap();
+		// A test elsewhere may fork while the listener closes, and its child
+		// briefly shares the descriptor, so allow a moment for that.
+		let deadline = Instant::now() + Duration::from_secs(2);
+		let _rebound = loop {
+			match std::net::TcpListener::bind(address) {
+				Ok(listener) => break listener,
+				Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+				Err(error) => panic!("the stopped server must release {address}: {error}"),
+			}
+		};
 		assert!(message.contains("Studio exited"), "{message}");
 		assert!(message.contains("retained valid manifest"), "{message}");
 		assert_eq!(core.source_generation(), before);
