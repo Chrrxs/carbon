@@ -412,12 +412,14 @@ fn inventory_file(path: &Path) -> Result<HashMap<PathBuf, RecoveryFingerprint>> 
 /// Wait for either a new recovery file or a preexisting file which the caller
 /// can prove represents the current Studio state. A candidate must keep the
 /// same size and modification time across two polls before it is handed to the
-/// decoder, so Studio never races Carbon with a partially written place.
+/// decoder, so Studio never races Carbon with a partially written place. Once
+/// `studio_closed`, nothing writes another save: only one already waiting counts.
 pub(crate) fn wait_for_recovery<T>(
 	sources: &[RecoverySource],
 	started_at: SystemTime,
 	timeout: Duration,
 	cancelled: impl Fn() -> bool,
+	studio_closed: impl Fn() -> bool,
 	mut accept: impl FnMut(&Path, RecoveryFreshness) -> Result<RecoveryAcceptance<T>>,
 ) -> Result<(RecoveryKind, PathBuf, T)> {
 	ensure!(
@@ -432,6 +434,8 @@ pub(crate) fn wait_for_recovery<T>(
 			!cancelled(),
 			"Capture Manifest was cancelled while waiting for Studio auto-recovery"
 		);
+		// Read before the scan, so a save written just before the close is seen.
+		let last_save = studio_closed();
 		let mut candidates = Vec::new();
 		for source in sources {
 			let current = source
@@ -452,6 +456,13 @@ pub(crate) fn wait_for_recovery<T>(
 				Some((source.kind, path, fingerprint, freshness))
 			}));
 		}
+		ensure!(
+			!last_save
+				|| candidates
+					.iter()
+					.any(|(_, _, _, freshness)| *freshness == RecoveryFreshness::New),
+			"Studio closed without another save"
+		);
 		candidates.sort_by_key(|(_, _, fingerprint, freshness)| {
 			std::cmp::Reverse((*freshness == RecoveryFreshness::New, fingerprint.modified))
 		});
@@ -572,6 +583,7 @@ mod tests {
 			SystemTime::now(),
 			Duration::from_secs(1),
 			|| false,
+			|| false,
 			|path, freshness| {
 				assert_eq!(freshness, RecoveryFreshness::Preexisting);
 				let value = fs::read(path)?;
@@ -610,6 +622,7 @@ mod tests {
 			started_at,
 			Duration::from_secs(2),
 			|| false,
+			|| false,
 			|path, freshness| {
 				assert_eq!(freshness, RecoveryFreshness::New);
 				Ok(RecoveryAcceptance::Accept(fs::read(path)?))
@@ -621,6 +634,45 @@ mod tests {
 		assert_eq!(path, served);
 		assert_eq!(value, b"manually saved place");
 		fs::remove_dir_all(directory).unwrap();
+	}
+
+	#[test]
+	fn a_closed_studio_leaves_only_a_save_it_already_wrote() {
+		let directory = tempfile::tempdir().unwrap();
+		let served = directory.path().join("carbon-serve-closed.rbxl");
+		fs::write(&served, b"original").unwrap();
+		let sources = vec![RecoverySource::served_place(served.clone()).unwrap()];
+		let started_at = SystemTime::now();
+		let wait = || {
+			wait_for_recovery(
+				&sources,
+				started_at,
+				Duration::from_secs(30),
+				|| false,
+				|| true,
+				|path, freshness| {
+					assert_eq!(freshness, RecoveryFreshness::New);
+					let saved = fs::read(path)?;
+					Ok(if saved == b"another session's place" {
+						RecoveryAcceptance::Reject
+					} else {
+						RecoveryAcceptance::Accept(saved)
+					})
+				},
+			)
+		};
+
+		let started = Instant::now();
+		let error = wait().unwrap_err();
+		assert!(
+			error.to_string().contains("Studio closed without another save"),
+			"{error:#}"
+		);
+		fs::write(&served, b"another session's place").unwrap();
+		assert!(wait().is_err(), "a rejected save is not worth waiting for");
+		fs::write(&served, b"saved while closing Studio").unwrap();
+		assert_eq!(wait().unwrap().2, b"saved while closing Studio");
+		assert!(started.elapsed() < Duration::from_secs(10));
 	}
 
 	#[test]
@@ -702,6 +754,7 @@ mod tests {
 			&sources,
 			SystemTime::now(),
 			Duration::from_secs(1),
+			|| false,
 			|| false,
 			|_, _| Ok(RecoveryAcceptance::Accept(())),
 		)

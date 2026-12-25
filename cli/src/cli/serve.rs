@@ -29,6 +29,9 @@ use crate::{
 const SERVE_HOST: &str = "127.0.0.1";
 const QUALIFICATION_STUDIO_NAME: &str = "CARBON_QUALIFICATION_STUDIO_NAME";
 const MANAGED_STUDIO_ATTESTATION_TIMEOUT: Duration = Duration::from_secs(120);
+/// Lets a save made while closing Studio settle, and its successor appear.
+const STUDIO_EXIT_SETTLE: Duration = Duration::from_secs(2);
+const STUDIO_WATCH_RETRY: Duration = Duration::from_secs(10);
 
 #[cfg(unix)]
 fn desired_open_file_limit(_soft: u64, hard: u64) -> u64 {
@@ -201,14 +204,12 @@ fn clean(paths: &ServeCleanupPaths, session: Option<&Session>, managed_studio: O
 	paths.clean();
 }
 
-fn capture_before_shutdown(core: &Arc<Core>) -> Result<()> {
+fn capture_before_shutdown(core: &Arc<Core>, reason: &str) -> Result<()> {
 	if core.has_pending_managed_reload() {
-		crate::carbon_info!(
-			"End signal received during synchronization reload; retaining the latest committed manifest"
-		);
+		crate::carbon_info!("{reason} during synchronization reload; retaining the latest committed manifest");
 		return Ok(());
 	}
-	crate::carbon_info!("End signal received; preparing managed Studio shutdown");
+	crate::carbon_info!("{reason}; ending this Carbon session");
 	let message = core.capture_before_shutdown()?;
 	crate::carbon_info!("Studio shutdown: {}", message.bold());
 	Ok(())
@@ -291,6 +292,78 @@ fn managed_route_changed(
 	final_instance_id.is_some_and(|expected| expected != instance_id) && !managed_studio_exited().unwrap_or(false)
 }
 
+/// Follow the Studio that has the served place open, and report once none does.
+/// Studio installs an update by handing the place to its installer, which opens
+/// it in the new build, so the launched process exiting is not enough. Keeps
+/// reporting while serve declines to end, because another Studio may answer.
+fn follow_studio_until_closed(
+	launched: studio::StudioProcess,
+	stopping: &AtomicBool,
+	mut wait_for_exit: impl FnMut(studio::StudioProcess) -> Result<bool>,
+	mut find_successor: impl FnMut() -> Result<Option<studio::StudioProcess>>,
+	mut report_closed: impl FnMut(),
+	mut pause: impl FnMut(Duration),
+) {
+	let mut studio = launched;
+	while !stopping.load(Ordering::Acquire) {
+		let successor = match wait_for_exit(studio) {
+			Ok(true) => {
+				pause(STUDIO_EXIT_SETTLE);
+				find_successor()
+			}
+			// Abandoned because the session is ending.
+			Ok(false) => return,
+			Err(error) => Err(error),
+		};
+		match successor {
+			Ok(Some(successor)) => {
+				log::debug!(
+					"Studio PID {} passed the served place to PID {}",
+					studio.process_id,
+					successor.process_id
+				);
+				studio = successor;
+			}
+			Ok(None) => {
+				report_closed();
+				pause(STUDIO_WATCH_RETRY);
+			}
+			Err(error) => {
+				log::debug!("Could not confirm whether Studio was closed: {error:#}");
+				pause(STUDIO_WATCH_RETRY);
+			}
+		}
+	}
+}
+
+/// Tell serve once Studio is closed, so the session ends instead of waiting for
+/// saves that can never arrive.
+fn watch_managed_studio(
+	launched: studio::StudioProcess,
+	place_file_name: String,
+	stopping: Arc<AtomicBool>,
+	control: server::ServeControlSender,
+) -> thread::JoinHandle<()> {
+	thread::spawn(move || {
+		let is_stopping = || stopping.load(Ordering::Acquire);
+		follow_studio_until_closed(
+			launched,
+			&stopping,
+			|studio| studio::wait_for_exit(studio, is_stopping),
+			|| studio::find_studio_with_place(&place_file_name),
+			|| {
+				let _ = control.try_send(server::ServeControl::StudioClosed);
+			},
+			|duration| {
+				let deadline = Instant::now() + duration;
+				while !is_stopping() && Instant::now() < deadline {
+					thread::sleep(Duration::from_millis(50));
+				}
+			},
+		);
+	})
+}
+
 fn persist_served_studio_domain(project_path: &Path, cleanup_paths: &ServeCleanupPaths) -> Result<()> {
 	let materialized = project::materialize(project_path).context("failed to materialize served project topology")?;
 	cleanup_paths.register_composite(materialized.directory.clone());
@@ -302,16 +375,11 @@ fn persist_served_studio_domain(project_path: &Path, cleanup_paths: &ServeCleanu
 /// local test server Studio starts after writing the save end by itself.
 fn studio_quick_save_host(
 	managed_studio: &studio::ManagedStudio,
-	build_path: &Path,
+	place_file_name: String,
 ) -> Result<quick_save::StudioQuickSaveHost> {
 	let quick_save_file = recovery::studio_quick_save_file().context("failed to locate the Studio quick-save file")?;
 	let lock_file = util::get_carbon_dir()?.join("studio-quick-save.lock");
 	let process = managed_studio.process_identity();
-	let place_file_name = build_path
-		.file_name()
-		.context("the managed place has no file name")?
-		.to_string_lossy()
-		.into_owned();
 	Ok(quick_save::StudioQuickSaveHost {
 		quick_save_file,
 		lock_file,
@@ -348,6 +416,7 @@ fn prepare_served_core(
 
 /// Build and launch a managed place, then serve its frozen project topology.
 /// SIGINT, SIGTERM, and SIGHUP capture the connected Studio place before exit.
+/// Closing Studio ends the session.
 #[derive(Parser)]
 pub struct Serve {
 	/// Explicit `*.carbon.json` project, or a directory containing exactly one.
@@ -393,6 +462,11 @@ impl Serve {
 		};
 
 		let build_path = temporary_build_path()?;
+		let place_file_name = build_path
+			.file_name()
+			.context("the managed place has no file name")?
+			.to_string_lossy()
+			.into_owned();
 		let cleanup_paths = ServeCleanupPaths::new(build_path.clone(), PathBuf::new());
 		if let Err(error) = persist_served_studio_domain(&project_path, &cleanup_paths) {
 			cleanup_paths.clean();
@@ -431,7 +505,7 @@ impl Serve {
 			managed_studio.owner()
 		);
 
-		let quick_save_host = match studio_quick_save_host(&managed_studio, &build_path) {
+		let quick_save_host = match studio_quick_save_host(&managed_studio, place_file_name.clone()) {
 			Ok(host) => Some(host),
 			Err(error) => {
 				crate::carbon_warn!(
@@ -572,6 +646,12 @@ impl Serve {
 				Err(_) => {}
 			}
 		});
+		let studio_watch = watch_managed_studio(
+			managed_studio.process(),
+			place_file_name,
+			Arc::clone(&readiness_stopping),
+			control_sender.clone(),
+		);
 		core.queue().on_first_subscribe(move |_, route| {
 			let _ = ready_sender.try_send(route.map(|route| route.instance_id.clone()));
 		});
@@ -614,9 +694,15 @@ impl Serve {
 				control_receiver.clone(),
 				move |control| match control {
 					server::ServeControl::Abort => true,
-					server::ServeControl::Shutdown => {
+					// Another Studio that answers still holds edits to save.
+					server::ServeControl::StudioClosed if active_core.has_responding_studio() => false,
+					server::ServeControl::Shutdown | server::ServeControl::StudioClosed => {
+						let reason = match control {
+							server::ServeControl::StudioClosed => "Studio was closed",
+							_ => "End signal received",
+						};
 						if let Err(error) = capture_then_close_managed_studio(
-							|| capture_before_shutdown(&active_core),
+							|| capture_before_shutdown(&active_core, reason),
 							|| shutdown_studio.stop(),
 						) {
 							let message = format!("managed Studio shutdown failed: {error:#}");
@@ -744,6 +830,7 @@ impl Serve {
 		core.stop_automatic_capture_monitor();
 		readiness_stopping.store(true, Ordering::Release);
 		let _ = readiness_worker.join();
+		let _ = studio_watch.join();
 		clean(&cleanup_paths, Some(&session), Some(&managed_studio));
 		if let Some(error) = readiness_failure.lock().take() {
 			anyhow::bail!(error);
@@ -835,6 +922,89 @@ mod tests {
 		assert!(!managed_route_changed(Some("anon:first"), "anon:second", exited));
 		assert!(!managed_route_changed(Some("anon:first"), "anon:first", running));
 		assert!(!managed_route_changed(None, "anon:second", running));
+	}
+
+	/// Run the Studio follower against scripted waits and successors until it
+	/// has reported a closed Studio `reports` times. Returns the PIDs it waited on.
+	fn follow_scripted_studio(
+		mut waits: Vec<Result<bool>>,
+		mut successors: Vec<Result<Option<u32>>>,
+		reports: usize,
+	) -> (Vec<u32>, usize) {
+		let process = |process_id| studio::StudioProcess {
+			process_id,
+			creation_filetime: 1,
+		};
+		let stopping = AtomicBool::new(false);
+		let waited = std::cell::RefCell::new(Vec::new());
+		let reported = Cell::new(0);
+		let pauses = Cell::new(0);
+		waits.reverse();
+		successors.reverse();
+		follow_studio_until_closed(
+			process(1),
+			&stopping,
+			|studio| {
+				waited.borrow_mut().push(studio.process_id);
+				waits.pop().unwrap_or(Ok(true))
+			},
+			|| Ok(successors.pop().unwrap_or(Ok(None))?.map(process)),
+			|| {
+				reported.set(reported.get() + 1);
+				if reported.get() == reports {
+					stopping.store(true, Ordering::Release);
+				}
+			},
+			|_| {
+				pauses.set(pauses.get() + 1);
+				assert!(pauses.get() < 50, "the follower never settled");
+			},
+		);
+		(waited.into_inner(), reported.get())
+	}
+
+	#[test]
+	fn closing_studio_ends_the_session() {
+		let (waited, reported) = follow_scripted_studio(vec![Ok(true)], vec![Ok(None)], 1);
+		assert_eq!(reported, 1, "a closed Studio must end the session");
+		assert_eq!(waited, [1]);
+	}
+
+	#[test]
+	fn an_updating_studio_keeps_the_session_until_the_new_build_is_closed() {
+		// The old build hands the place to the installer, which opens the new one.
+		let (waited, reported) = follow_scripted_studio(Vec::new(), vec![Ok(Some(2)), Ok(Some(3)), Ok(None)], 1);
+		assert_eq!(waited, [1, 2, 3]);
+		assert_eq!(reported, 1);
+	}
+
+	#[test]
+	fn an_unconfirmed_studio_exit_never_ends_the_session() {
+		let lookup_failed = || Err(anyhow::anyhow!("native lookup failed"));
+		let (waited, reported) = follow_scripted_studio(
+			vec![lookup_failed(), Ok(true)],
+			vec![lookup_failed_successor(), Ok(None)],
+			1,
+		);
+		assert_eq!(waited, [1, 1, 1], "each inconclusive lookup is repeated");
+		assert_eq!(reported, 1);
+	}
+
+	fn lookup_failed_successor() -> Result<Option<u32>> {
+		anyhow::bail!("native lookup failed")
+	}
+
+	#[test]
+	fn a_closed_studio_is_reported_again_while_serve_declines_to_end() {
+		// Serve keeps running while a Studio it cannot attribute is connected.
+		let (_, reported) = follow_scripted_studio(Vec::new(), Vec::new(), 3);
+		assert_eq!(reported, 3);
+	}
+
+	#[test]
+	fn a_stopping_session_abandons_the_studio_it_follows() {
+		let (waited, reported) = follow_scripted_studio(vec![Ok(false)], Vec::new(), 1);
+		assert_eq!((waited, reported), (vec![1], 0));
 	}
 
 	#[test]

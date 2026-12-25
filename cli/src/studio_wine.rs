@@ -24,7 +24,7 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use crate::wine_credentials::CredentialLocks;
+use crate::{studio::StudioProcess, wine_credentials::CredentialLocks};
 
 pub(crate) const LAUNCHER_ENV: &str = "ROBLOX_STUDIO_WINE_LAUNCHER";
 const PREFIX_ENV: &str = "WINEPREFIX";
@@ -32,6 +32,8 @@ const STUDIO_EXE_ENV: &str = "ROBLOX_STUDIO_EXE";
 /// Display and session variables Studio's Wine graphics driver may need.
 const FORWARDED_DISPLAY_ENV: [&str; 4] = ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"];
 const STUDIO_EXECUTABLE_NAME: &str = "RobloxStudioBeta.exe";
+/// Shared by Studio and the installer that reopens it after an update.
+const STUDIO_PROGRAM_PREFIX: &str = "RobloxStudio";
 const STUDIO_EXEC_TIMEOUT: Duration = Duration::from_secs(30);
 const STUDIO_STOP_GRACE: Duration = Duration::from_secs(10);
 const STUDIO_KILL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -529,13 +531,36 @@ impl ProcFs {
 		}))
 	}
 
-	fn studio_processes(&self) -> Result<Vec<u32>> {
+	fn process_ids(&self) -> Result<impl Iterator<Item = u32>> {
 		let entries = fs::read_dir(&self.root).with_context(|| format!("failed to read {}", self.root.display()))?;
-		let mut processes = Vec::new();
-		for entry in entries.flatten() {
-			let Some(process_id) = entry.file_name().to_str().and_then(|name| name.parse().ok()) else {
+		Ok(entries
+			.flatten()
+			.filter_map(|entry| entry.file_name().to_str().and_then(|name| name.parse().ok())))
+	}
+
+	fn find_studio_with_place(&self, place_file_name: &str) -> Result<Option<StudioProcess>> {
+		for process_id in self.process_ids()? {
+			// Other users' processes may be unreadable; Studio runs as this user.
+			let Ok(Some(command_line)) = self.read_process_file(process_id, "cmdline") else {
 				continue;
 			};
+			if has_place_open(&command_line, place_file_name) {
+				// Inconclusive, not absent: it may just have passed the place on.
+				let identity = self
+					.identity(process_id)?
+					.with_context(|| format!("Studio process {process_id} exited while it was looked up"))?;
+				return Ok(Some(StudioProcess {
+					process_id,
+					creation_filetime: identity.creation_filetime,
+				}));
+			}
+		}
+		Ok(None)
+	}
+
+	fn studio_processes(&self) -> Result<Vec<u32>> {
+		let mut processes = Vec::new();
+		for process_id in self.process_ids()? {
 			if self
 				.identity(process_id)
 				.ok()
@@ -754,11 +779,26 @@ fn stop_process(pidfd: &PidFd, process_id: u32) -> Result<()> {
 	Ok(())
 }
 
-pub(crate) fn wait_for_exit(process_id: u32) -> Result<()> {
-	if let Some(pidfd) = PidFd::open(process_id)? {
-		pidfd.wait(None)?;
+/// Block until this exact process has exited, or return false once `abandon`
+/// gives up first.
+pub(crate) fn wait_for_exit(
+	process_id: u32,
+	creation_filetime: u64,
+	mut abandon: impl FnMut() -> bool,
+) -> Result<bool> {
+	let Some(pidfd) = PidFd::open(process_id)? else {
+		return Ok(true);
+	};
+	// The pidfd pins whichever process has the PID now, so check it is the one.
+	if managed_process_exited(process_id, creation_filetime)? {
+		return Ok(true);
 	}
-	Ok(())
+	while !pidfd.wait(Some(POLL_INTERVAL))? {
+		if abandon() {
+			return Ok(false);
+		}
+	}
+	Ok(true)
 }
 
 pub(crate) fn managed_process_exited(process_id: u32, creation_filetime: u64) -> Result<bool> {
@@ -784,6 +824,26 @@ fn is_quick_save_test_session(command_line: &[u8], place_file_name: &str) -> boo
 		pair[0].trim_start_matches('-') == "task" && matches!(pair[1].as_str(), "startserver" | "startclient")
 	});
 	test_task && arguments.iter().any(|argument| argument.contains(&place))
+}
+
+/// Whether a NUL-separated argv is a Studio or Studio installer started on
+/// `place_file_name`, other than a local test session.
+fn has_place_open(command_line: &[u8], place_file_name: &str) -> bool {
+	let program = command_line.split(|byte| *byte == 0).next().unwrap_or_default();
+	let studio = program
+		.rsplit(|byte| matches!(byte, b'/' | b'\\'))
+		.next()
+		.and_then(|name| name.get(..STUDIO_PROGRAM_PREFIX.len()))
+		.is_some_and(|prefix| prefix.eq_ignore_ascii_case(STUDIO_PROGRAM_PREFIX.as_bytes()));
+	studio
+		&& String::from_utf8_lossy(command_line)
+			.to_ascii_lowercase()
+			.contains(&place_file_name.to_ascii_lowercase())
+		&& !is_quick_save_test_session(command_line, place_file_name)
+}
+
+pub(crate) fn find_studio_with_place(place_file_name: &str) -> Result<Option<StudioProcess>> {
+	ProcFs::system().find_studio_with_place(place_file_name)
 }
 
 /// Count the Studio test server and clients a quick save of `place_file_name`
@@ -1317,10 +1377,71 @@ mod tests {
 	}
 
 	#[test]
-	fn wait_for_exit_returns_after_the_process_exits() {
-		let mut child = Command::new("sleep").arg("0.2").spawn().unwrap();
-		wait_for_exit(child.id()).unwrap();
+	fn wait_for_exit_returns_once_the_exact_process_exits_or_the_caller_gives_up() {
+		let mut child = Command::new("sleep").arg("0.5").spawn().unwrap();
+		let started = ProcFs::system()
+			.identity(child.id())
+			.unwrap()
+			.unwrap()
+			.creation_filetime;
+		assert!(!wait_for_exit(child.id(), started, || true).unwrap());
+		let reused = started - START_TIME_TOLERANCE - 1;
+		assert!(wait_for_exit(child.id(), reused, || panic!("the PID was reused")).unwrap());
+		assert_eq!(child.try_wait().unwrap(), None);
+		assert!(wait_for_exit(child.id(), started, || false).unwrap());
 		assert!(child.wait().unwrap().success());
+		assert!(wait_for_exit(child.id(), started, || false).unwrap());
+	}
+
+	#[test]
+	fn the_served_place_is_found_in_studio_and_its_installer_but_not_in_test_sessions() {
+		let root = proc_root(1_700_000_000);
+		let proc = ProcFs::new(root.path(), STUDIO_EXECUTABLE_NAME);
+		let place = "carbon-serve-0123.rbxl";
+		proc_process(root.path(), 3, "bash", 'S', 0, b"bash\0/tmp/carbon-serve-0123.rbxl\0");
+		proc_process(
+			root.path(),
+			4,
+			"studio",
+			'S',
+			0,
+			b"C:\\v1\\RobloxStudioBeta.exe\0-task\0StartServer\0-localProjectFile\0Z:/tmp/carbon-serve-0123.rbxl\0",
+		);
+		proc_process(
+			root.path(),
+			5,
+			"studio",
+			'S',
+			0,
+			b"RobloxStudioBeta.exe\0--localPlaceFile\0Z:/tmp/carbon-serve-9999.rbxl\0",
+		);
+		assert_eq!(proc.find_studio_with_place(place).unwrap(), None);
+
+		proc_process(
+			root.path(),
+			6,
+			"installer",
+			'S',
+			500,
+			b"C:\\v1\\RobloxStudioInstaller.exe\0-launchIntentString\0{\"localplacefile\":\"Z:/tmp/Carbon-Serve-0123.rbxl\"}\0",
+		);
+		let installer = proc.find_studio_with_place(place).unwrap().unwrap();
+		assert_eq!(installer.process_id, 6);
+		assert_eq!(
+			installer.creation_filetime,
+			proc.identity(6).unwrap().unwrap().creation_filetime
+		);
+
+		fs::remove_dir_all(root.path().join("6")).unwrap();
+		proc_process(
+			root.path(),
+			7,
+			"studio",
+			'S',
+			900,
+			b"C:\\v2\\RobloxStudioBeta.exe\0--localPlaceFile\0Z:/tmp/carbon-serve-0123.rbxl\0",
+		);
+		assert_eq!(proc.find_studio_with_place(place).unwrap().unwrap().process_id, 7);
 	}
 
 	/// Freshly written executables race other tests' forks (ETXTBSY), so the

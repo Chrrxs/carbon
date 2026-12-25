@@ -36,6 +36,8 @@ mod unsubscribe;
 pub enum ServeControl {
 	Abort,
 	Shutdown,
+	/// No Studio has the served place open any more.
+	StudioClosed,
 	Reload,
 }
 
@@ -312,7 +314,7 @@ impl Server {
 		});
 
 		self.run_with_listener_control(listener, control_receiver, move |control| match control {
-			ServeControl::Abort | ServeControl::Shutdown | ServeControl::Reload => {
+			ServeControl::Abort | ServeControl::Shutdown | ServeControl::StudioClosed | ServeControl::Reload => {
 				if let Ok(mut lock) = shutdown.lock() {
 					if let Some(f) = lock.take() {
 						f();
@@ -340,7 +342,7 @@ impl Server {
 			loop {
 				match control_receiver.try_recv() {
 					Ok(control) => {
-						let graceful_stop = control == ServeControl::Shutdown;
+						let graceful_stop = matches!(control, ServeControl::Shutdown | ServeControl::StudioClosed);
 						let callback = Arc::clone(&control_callback);
 						let should_stop = actix_web::rt::task::spawn_blocking(move || {
 							callback.lock().unwrap_or_else(|error| error.into_inner())(control)
@@ -579,7 +581,7 @@ mod tests {
 						callback_sender.acknowledge_reload();
 						true
 					}
-					ServeControl::Abort | ServeControl::Shutdown => true,
+					ServeControl::Abort | ServeControl::Shutdown | ServeControl::StudioClosed => true,
 				}
 			})
 		});

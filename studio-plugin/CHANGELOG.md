@@ -10,7 +10,8 @@ All notable Carbon Studio plugin changes are documented here.
 - An explicit capture during a playtest ends the playtest first, then quick-saves: the plugin in the play server of a served place waits on `serve` and calls `StudioTestService:EndTest` when the edit Studio asks. A playtest that does not end within 15 seconds falls back to auto-recovery.
 - Serve continuously captures Studio's auto-recovery saves; stop and Ctrl+C accept either the next auto-recovery or a manual save over the temporary served place, while `carbon capture <PROJECT> <PLACE>` imports a file without a serve session.
 - Any Studio version can connect. The plugin tells `serve` which Studio it runs in and receives that build's own API; if `serve` cannot export it, the plugin warns and uses the API `serve` started with instead of refusing.
-- A Studio that closes itself to update, or that is reopened after a crash, reconnects to the running `serve` session, and stop captures its edits.
+- A Studio that closes itself to update reconnects to the running `serve` session, and stop captures its edits.
+- Closing Studio ends its `serve` session, after committing a save made while closing, instead of leaving `serve` waiting for saves that can never arrive.
 - Studio-owned reflection descriptors now come automatically from the exact installed Studio build; the bundled database only supplies Carbon-specific adapters and historical aliases.
 
 ## [0.1.0] - 2026-07-17

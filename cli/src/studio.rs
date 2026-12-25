@@ -27,6 +27,13 @@ const MCP_INSTANCE_TIMEOUT: Duration = Duration::from_secs(120);
 const MCP_PROTOCOL_VERSION: u64 = 3;
 const DEFAULT_MCP_URL: &str = "http://127.0.0.1:58741";
 const MCP_URL_ENV: &str = "CARBON_STUDIO_MCP_URL";
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const PROCESS_OBSERVER_POLL_INTERVAL: Duration = Duration::from_millis(25);
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const PROCESS_EXIT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Listing every command line is slower than looking up one PID.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const PLACE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 const STUDIO_AUDIO_GUARD_SCRIPT: &str = include_str!("studio_audio_guard.ps1");
@@ -508,6 +515,14 @@ struct VirtualDesktopTarget {
 	id: String,
 }
 
+/// One exact Studio or Studio installer process. The creation time tells it
+/// apart from a later process that reuses its PID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StudioProcess {
+	pub(crate) process_id: u32,
+	pub(crate) creation_filetime: u64,
+}
+
 #[derive(Clone)]
 pub struct ManagedStudio {
 	launch: ManagedLaunch,
@@ -534,6 +549,13 @@ impl ManagedStudio {
 			studio_executable: self.studio_executable.clone(),
 			creation_filetime: self.launch.creation_filetime,
 		})
+	}
+
+	pub(crate) fn process(&self) -> StudioProcess {
+		StudioProcess {
+			process_id: self.launch.process_id,
+			creation_filetime: self.launch.creation_filetime,
+		}
 	}
 
 	pub(crate) fn process_identity(&self) -> StudioProcessIdentity {
@@ -1770,6 +1792,43 @@ pub fn launch_managed(path: PathBuf, _studio_dir: &Path, desktop_name: &str) -> 
 	})
 }
 
+/// Run a read-only PowerShell observer and return its answer, or `None` when
+/// `abandon` gave up on it first. Only the observer is ever stopped, never the
+/// Studio process it observes.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn observe_processes(script: &str, mut abandon: impl FnMut() -> bool) -> Result<Option<String>> {
+	let mut observer = powershell_command()?
+		.args(["-NoProfile", "-NonInteractive", "-Command", script])
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::null())
+		.spawn()
+		.context("failed to look up the Studio process")?;
+	while observer.try_wait()?.is_none() {
+		if abandon() {
+			let _ = observer.kill();
+			let _ = observer.wait();
+			return Ok(None);
+		}
+		thread::sleep(PROCESS_OBSERVER_POLL_INTERVAL);
+	}
+	let output = observer.wait_with_output()?;
+	ensure!(
+		output.status.success(),
+		"Studio process lookup failed: {}",
+		output.status
+	);
+	Ok(Some(String::from_utf8_lossy(&output.stdout).trim().to_owned()))
+}
+
+/// A lookup that answers without waiting for a process. Interop can itself be
+/// unavailable, so bound it.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn look_up_processes(script: &str, timeout: Duration) -> Result<String> {
+	let deadline = Instant::now() + timeout;
+	observe_processes(script, || Instant::now() >= deadline)?.context("Studio process lookup timed out")
+}
+
 /// On WSL the PID belongs to Windows, not to the Linux PID namespace.
 /// A reused PID also means the original process is gone. Never interpret an
 /// access error, missing interop, or a malformed reply as proof of exit.
@@ -1792,31 +1851,7 @@ if ($process.HasExited -or $process.StartTime.ToFileTimeUtc() -ne {creation_file
 }}
 "#
 		);
-		// Interop can itself be unavailable during shutdown. Bound the helper,
-		// not the Studio process it observes.
-		let mut probe = powershell_command()?
-			.args(["-NoProfile", "-NonInteractive", "-Command", &script])
-			.stdin(Stdio::null())
-			.stdout(Stdio::piped())
-			.stderr(Stdio::null())
-			.spawn()
-			.context("failed to check the managed Studio process")?;
-		let deadline = Instant::now() + Duration::from_secs(5);
-		while probe.try_wait()?.is_none() {
-			if Instant::now() >= deadline {
-				let _ = probe.kill();
-				let _ = probe.wait();
-				anyhow::bail!("managed Studio process lookup timed out");
-			}
-			thread::sleep(Duration::from_millis(25));
-		}
-		let output = probe.wait_with_output()?;
-		ensure!(
-			output.status.success(),
-			"Studio process lookup failed: {}",
-			output.status
-		);
-		match String::from_utf8_lossy(&output.stdout).trim() {
+		match look_up_processes(&script, PROCESS_EXIT_PROBE_TIMEOUT)?.as_str() {
 			"exited" => Ok(true),
 			"running" => Ok(false),
 			_ => anyhow::bail!("unexpected Studio process lookup response"),
@@ -1827,6 +1862,93 @@ if ($process.HasExited -or $process.StartTime.ToFileTimeUtc() -ne {creation_file
 		let _ = (process_id, creation_filetime);
 		Ok(false)
 	}
+}
+
+/// Block until this exact process has exited. Returns false when `abandon`
+/// gave up first. As with any other lookup, a failure is not proof of exit.
+pub(crate) fn wait_for_exit(process: StudioProcess, mut abandon: impl FnMut() -> bool) -> Result<bool> {
+	let StudioProcess {
+		process_id,
+		creation_filetime,
+	} = process;
+	#[cfg(target_os = "linux")]
+	if wine_host()?.is_some() {
+		return crate::studio_wine::wait_for_exit(process_id, creation_filetime, abandon);
+	}
+	#[cfg(any(target_os = "linux", target_os = "windows"))]
+	{
+		let script = format!(
+			r#"
+$ErrorActionPreference = 'Stop'
+try {{ $process = [Diagnostics.Process]::GetProcessById({process_id}) }}
+catch [ArgumentException] {{ 'exited'; exit 0 }}
+if (-not $process.HasExited -and $process.StartTime.ToFileTimeUtc() -eq {creation_filetime}) {{
+    $process.WaitForExit()
+}}
+'exited'
+"#
+		);
+		match observe_processes(&script, &mut abandon)?.as_deref() {
+			None => Ok(false),
+			Some("exited") => Ok(true),
+			Some(_) => anyhow::bail!("unexpected Studio process lookup response"),
+		}
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+	{
+		let _ = (process_id, creation_filetime, &mut abandon);
+		anyhow::bail!("watching Studio exit is unsupported on this platform")
+	}
+}
+
+/// Find the Studio that was started on the served place, or the Studio
+/// installer that will reopen it there: an update passes the place along on
+/// every command line until the new build has it open. The local tests Studio
+/// starts for a quick save name the place too, but hold no edits.
+pub(crate) fn find_studio_with_place(place_file_name: &str) -> Result<Option<StudioProcess>> {
+	ensure!(!place_file_name.is_empty(), "the served place has no file name");
+	#[cfg(target_os = "linux")]
+	if wine_host()?.is_some() {
+		return crate::studio_wine::find_studio_with_place(place_file_name);
+	}
+	#[cfg(any(target_os = "linux", target_os = "windows"))]
+	{
+		let answer = look_up_processes(&studio_with_place_script(place_file_name), PLACE_LOOKUP_TIMEOUT)?;
+		if answer.is_empty() {
+			return Ok(None);
+		}
+		let (process_id, creation_filetime) = answer
+			.split_once('\t')
+			.with_context(|| format!("unexpected Studio process: {answer}"))?;
+		Ok(Some(StudioProcess {
+			process_id: process_id.parse().context("invalid Studio PID")?,
+			creation_filetime: creation_filetime.parse().context("invalid Studio creation time")?,
+		}))
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+	anyhow::bail!("finding the Studio that has a place open is unsupported on this platform")
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn studio_with_place_script(place_file_name: &str) -> String {
+	let encoded_place = BASE64_STANDARD.encode(place_file_name.as_bytes());
+	// WMI truncates the creation time, so read it from the process itself. That
+	// fails when the process exits meanwhile, which leaves the lookup
+	// inconclusive: it may just have passed the place on.
+	format!(
+		r#"
+$ErrorActionPreference = 'Stop'
+$place = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded_place}'))
+foreach ($candidate in Get-CimInstance Win32_Process -Filter "Name LIKE 'RobloxStudio%'") {{
+    $commandLine = [string]$candidate.CommandLine
+    if ($commandLine.IndexOf($place, [StringComparison]::OrdinalIgnoreCase) -lt 0) {{ continue }}
+    if ($commandLine -match '(^|\s)--?task\s+(StartServer|StartClient)(\s|$)') {{ continue }}
+    $process = [Diagnostics.Process]::GetProcessById($candidate.ProcessId)
+    "$($process.Id)`t$($process.StartTime.ToFileTimeUtc())"
+    exit 0
+}}
+"#
+	)
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1965,44 +2087,6 @@ fn terminate_process(process_id: u32, executable: &str, creation_filetime: u64) 
 
 	#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 	anyhow::bail!("Roblox Studio process termination is unsupported")
-}
-
-pub fn wait_for_exit(process_id: u32) -> Result<()> {
-	#[cfg(target_os = "linux")]
-	if wine_host()?.is_some() {
-		return crate::studio_wine::wait_for_exit(process_id);
-	}
-	#[cfg(any(target_os = "linux", target_os = "windows"))]
-	{
-		let script = format!(
-			"$process = Get-Process -Id {process_id} -ErrorAction SilentlyContinue; if ($null -ne $process) {{ $process.WaitForExit() }}"
-		);
-		let status = powershell_command()?
-			.args(["-NoProfile", "-NonInteractive", "-Command", &script])
-			.stdin(Stdio::null())
-			.stdout(Stdio::null())
-			.stderr(Stdio::null())
-			.status()?;
-		ensure!(status.success(), "Roblox Studio process monitor failed");
-		return Ok(());
-	}
-
-	#[cfg(target_os = "macos")]
-	{
-		loop {
-			if !Command::new("kill")
-				.args(["-0", &process_id.to_string()])
-				.status()?
-				.success()
-			{
-				return Ok(());
-			}
-			std::thread::sleep(std::time::Duration::from_millis(250));
-		}
-	}
-
-	#[allow(unreachable_code)]
-	Ok(())
 }
 
 #[allow(unused_variables)]
@@ -3104,6 +3188,7 @@ mod tests {
 		};
 		for script in [
 			quick_save_test_session_script(&studio, 133_700_000_000),
+			studio_with_place_script("carbon-serve-0123.rbxl"),
 			terminate_process_script(47_312, r"C:\Roblox\RobloxStudioBeta.exe", 133_700_123_456),
 		] {
 			let encoded = BASE64_STANDARD.encode(script.as_bytes());
@@ -3171,10 +3256,109 @@ mod tests {
 		let (pid, started) = (pid.parse().unwrap(), started.parse().unwrap());
 		assert!(!managed_process_exited(pid, started).unwrap());
 		assert!(managed_process_exited(pid, started - 1).unwrap());
+		let process = |creation_filetime| StudioProcess {
+			process_id: pid,
+			creation_filetime,
+		};
+		assert!(wait_for_exit(process(started - 1), || false).unwrap());
+		let deadline = Instant::now() + Duration::from_secs(3);
+		assert!(!wait_for_exit(process(started), || Instant::now() >= deadline).unwrap());
 		assert!(child.try_wait().unwrap().is_none());
 		drop(child.stdin.take());
 		assert!(child.wait().unwrap().success());
 		assert!(managed_process_exited(pid, started).unwrap());
+		assert!(wait_for_exit(process(started), || false).unwrap());
+	}
+
+	/// Start a stand-in for a Studio program from its own copy of `cmd.exe`. It
+	/// carries `arguments` on its command line and exits when stdin closes.
+	#[cfg(any(target_os = "linux", target_os = "windows"))]
+	fn stand_in_studio(directory: &Path, program: &str, arguments: &str) -> std::process::Child {
+		let executable = directory.join(program);
+		if !executable.exists() {
+			fs::copy(windows_test_path(r"C:\Windows\System32\cmd.exe"), &executable).unwrap();
+		}
+		Command::new(executable)
+			.args(["/d", "/c", "set /p stop= & rem"])
+			.args(arguments.split(' '))
+			.stdin(Stdio::piped())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null())
+			.spawn()
+			.unwrap()
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "windows"))]
+	fn windows_test_path(path: &str) -> PathBuf {
+		#[cfg(target_os = "linux")]
+		{
+			let output = Command::new("wslpath").arg("-u").arg(path).output().unwrap();
+			PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
+		}
+		#[cfg(target_os = "windows")]
+		PathBuf::from(path)
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "windows"))]
+	#[test]
+	fn the_served_place_is_found_in_studio_and_its_installer_but_not_in_test_sessions() {
+		#[cfg(target_os = "linux")]
+		if std::env::var_os("WSL_DISTRO_NAME").is_none() {
+			return;
+		}
+		let output = powershell_command()
+			.unwrap()
+			.args(["-NoProfile", "-NonInteractive", "-Command", "[IO.Path]::GetTempPath()"])
+			.output()
+			.unwrap();
+		let directory = tempfile::Builder::new()
+			.prefix("carbon-stand-in-studio-")
+			.tempdir_in(windows_test_path(String::from_utf8(output.stdout).unwrap().trim()))
+			.unwrap();
+		let place = format!("carbon-serve-{}.rbxl", uuid::Uuid::new_v4().simple());
+		let find = || find_studio_with_place(&place).unwrap();
+		let close = |mut child: std::process::Child| {
+			drop(child.stdin.take());
+			child.wait().unwrap();
+		};
+		assert_eq!(find(), None);
+
+		let test_server = stand_in_studio(
+			directory.path(),
+			"RobloxStudioCarbonTest.exe",
+			&format!("-task StartServer -localProjectFile //wsl.localhost/tmp/{place}"),
+		);
+		let other_place = stand_in_studio(
+			directory.path(),
+			"RobloxStudioCarbonTest.exe",
+			"--task EditFile --localPlaceFile //wsl.localhost/tmp/carbon-serve-other.rbxl",
+		);
+		assert_eq!(find(), None);
+
+		let installer = stand_in_studio(
+			directory.path(),
+			"RobloxStudioCarbonTestInstaller.exe",
+			&format!("version-1 -launchIntentString {{task:EditFile,localplacefile://wsl.localhost/tmp/{place}}}"),
+		);
+		let found = find().expect("the installer that reopens the place");
+		assert!(!wait_for_exit(found, || true).unwrap());
+		close(installer);
+		assert!(wait_for_exit(found, || false).unwrap());
+
+		let studio = stand_in_studio(
+			directory.path(),
+			"RobloxStudioCarbonTest.exe",
+			&format!(
+				"--task EditFile --localPlaceFile //wsl.localhost/tmp/{}",
+				place.to_uppercase()
+			),
+		);
+		let reopened = find().expect("the Studio that has the place open");
+		assert_ne!(reopened, found);
+		for child in [studio, test_server, other_place] {
+			close(child);
+		}
+		assert_eq!(find(), None);
 	}
 
 	#[cfg(any(target_os = "linux", target_os = "windows"))]

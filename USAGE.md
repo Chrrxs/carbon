@@ -335,17 +335,24 @@ accept the first verified auto-recovery or manual save over the temporary
 reports no change, instead of waiting for an auto-recovery file Studio would
 never write.
 
-If the managed Studio process has already exited, `carbon stop` checks its
-native PID and creation time, finishes any recovery already accepted, and
-retains the last valid manifest instead of waiting for a new save. A stale
-plugin subscription does not keep the port open. A lost broker connection
-alone is not proof of process exit.
+Closing Studio ends the session. Once the managed Studio process has exited and
+no other Studio has the served place open, `carbon serve` commits a save you
+made while closing Studio, otherwise retains the last valid manifest, and exits
+within a few seconds. Edits that were never saved or captured are gone, as in
+any closed Studio, so run `carbon stop` or press Ctrl+C to capture everything
+first. The same applies when Studio crashes: start `carbon serve` again. A lost
+plugin or broker connection alone is not proof that Studio was closed, and
+`serve` keeps running.
+
+`carbon stop` works the same way if Studio was just closed: it checks the native
+PID and creation time instead of waiting for a new save. A stale plugin
+subscription does not keep the port open.
 
 Studio installs an update by closing itself and reopening the served place in
-the new build. `carbon serve` keeps running: once the original process has
-exited, the reopened Studio takes over the session, and `carbon stop` saves its
-edits as usual. Carbon did not start that Studio, so it stays open after
-`carbon stop`. The same applies when you reopen the place after a crash. If
+the new build. `carbon serve` recognizes the installer and the new Studio by the
+place they have open and keeps running: the reopened Studio takes over the
+session, and `carbon stop` saves its edits as usual. Carbon did not start that
+Studio, so it stays open after `carbon stop`; closing it ends the session. If
 source was captured or synced since that copy of the place was saved, the
 plugin refuses it; restart `carbon serve` instead.
 

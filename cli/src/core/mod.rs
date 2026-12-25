@@ -469,6 +469,35 @@ mod manifest_capture_retry_tests {
 		std::fs::remove_dir_all(directory).unwrap();
 	}
 
+	#[test]
+	fn a_save_made_while_closing_studio_is_captured_before_the_session_ends() {
+		let session = idle_quick_save_session("saved-while-closing", false);
+		session.core.register_studio_exit_probe(|| Ok(true));
+		// The user closed Studio and chose Save, then its process exited.
+		stamp_studio_change_generation(&session.served_place, "studio-saved-on-close");
+
+		let message = session.core.capture_last_save().expect("the save must be captured");
+		assert!(message.contains("manually saved temporary place"), "{message}");
+		assert_eq!(
+			session
+				.core
+				.studio_change_state
+				.lock()
+				.unwrap()
+				.last_captured_generation
+				.as_deref(),
+			Some("studio-saved-on-close")
+		);
+
+		// Closing without a save ends the waiting capture without a new one.
+		begin_monitor_capture(&session);
+		assert_eq!(session.core.capture_last_save(), None);
+		let message = session.core.capture_before_shutdown().unwrap();
+		assert!(message.contains("retained valid manifest"), "{message}");
+		drop(session.core);
+		std::fs::remove_dir_all(session.directory).unwrap();
+	}
+
 	fn studio_route(session: &str) -> Option<queue::StudioRoute> {
 		Some(queue::StudioRoute {
 			studio_session_id: session.to_owned(),
@@ -1316,15 +1345,14 @@ pub(crate) const CAPTURE_RECOVERED: u8 = 1;
 const CAPTURE_CANCELLED: u8 = 2;
 const CAPTURE_COMMITTING: u8 = 3;
 pub(crate) const CAPTURE_COMMITTED: u8 = 4;
+/// Collecting, but only a save Studio wrote before it closed.
+const CAPTURE_COLLECTING_LAST_SAVE: u8 = 5;
 
 fn claim_capture_recovery(phase: &AtomicU8) -> Result<()> {
 	phase
-		.compare_exchange(
-			CAPTURE_COLLECTING,
-			CAPTURE_RECOVERED,
-			Ordering::AcqRel,
-			Ordering::Acquire,
-		)
+		.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+			matches!(state, CAPTURE_COLLECTING | CAPTURE_COLLECTING_LAST_SAVE).then_some(CAPTURE_RECOVERED)
+		})
 		.map(|_| ())
 		.map_err(|state| {
 			anyhow::anyhow!(if state == CAPTURE_CANCELLED {
@@ -1814,8 +1842,8 @@ impl Core {
 	}
 
 	/// Connect a Studio client. Studio installs an update by closing itself and
-	/// reopening its place in the new build, and a crashed Studio is reopened by
-	/// hand. Neither unsubscribes the old client, so release it first.
+	/// reopening its place in the new build. That does not unsubscribe the old
+	/// client, so release it first.
 	pub(crate) fn subscribe_studio(
 		&self,
 		client_id: u32,
@@ -1857,35 +1885,38 @@ impl Core {
 		}
 	}
 
-	/// A crash leaves the plugin subscribed. Do not wait for a quick save or
-	/// change probe from a dead process, but finish staging any recovery the
-	/// monitor already accepted before checking the last committed manifest.
+	/// Whether a Studio is connected and still responds, whichever it is.
+	pub(crate) fn has_responding_studio(&self) -> bool {
+		self.queue
+			.single_listener_id()
+			.is_ok_and(|client_id| self.studio_answers(client_id))
+	}
+
+	/// Studio closes without unsubscribing the plugin. Do not wait for a quick
+	/// save or change probe from a dead process, but let the monitor commit a
+	/// save made while closing before checking the last committed manifest.
 	/// A Studio that replaced the exited one still holds edits to save.
 	fn retain_after_studio_exit(&self) -> Result<Option<String>> {
 		let Some(probe) = self.studio_exit_probe.get() else {
 			return Ok(None);
 		};
 		match probe() {
-			Ok(true) => {
-				if self
-					.queue
-					.single_listener_id()
-					.is_ok_and(|client_id| self.studio_answers(client_id))
-				{
-					return Ok(None);
-				}
-			}
+			Ok(true) if self.has_responding_studio() => return Ok(None),
+			Ok(true) => {}
 			Ok(false) => return Ok(None),
 			Err(error) => {
 				log::warn!("Could not confirm managed Studio exit; preserving normal capture: {error:#}");
 				return Ok(None);
 			}
 		}
-		self.drain_capture_worker(claim_idle_capture_cancel);
+		let last_save = self.capture_last_save();
 		ensure!(
 			self.has_valid_manifest_fallback(),
 			"Managed Studio exited and no valid manifest is available to retain"
 		);
+		if let Some(message) = last_save {
+			return Ok(Some(format!("Managed Studio exited; {message}")));
+		}
 		Ok(Some(
 			"Managed Studio exited; retained valid manifest without requesting a new save".to_owned(),
 		))
@@ -2208,10 +2239,10 @@ impl Core {
 			}
 			let explicit_captures = core.explicit_capture_count();
 			match core.do_automatic_capture(CaptureTrigger::Monitor) {
-				// Stop and reload report the captures they join.
-				Ok(_) if core.explicit_capture_started_since(explicit_captures) => {}
-				Ok(message) => crate::carbon_info!("Captured Studio: {message}"),
 				Err(error) if core.is_studio_disconnected_error(&error) => break,
+				// Stop and reload report the captures they join.
+				_ if core.explicit_capture_started_since(explicit_captures) => {}
+				Ok(message) => crate::carbon_info!("Captured Studio: {message}"),
 				Err(error) => crate::carbon_error!("Automatic Studio capture failed: {error:#}"),
 			}
 			drop(core);
@@ -2219,6 +2250,36 @@ impl Core {
 		}
 		if let Some(core) = weak.upgrade() {
 			core.automatic_capture_enabled.store(false, Ordering::Release);
+		}
+	}
+
+	/// Let the capture waiting on an exited Studio commit a save that Studio
+	/// already wrote, for example when the user chose Save on closing it, and
+	/// end otherwise. Returns what was committed.
+	fn capture_last_save(&self) -> Option<String> {
+		let request_id = {
+			let capture = self.manifest_capture.lock().unwrap();
+			let operation = capture.as_ref().filter(|operation| operation.worker_active)?;
+			// A capture past collecting already has its save, so let it finish.
+			let _ = operation.phase.compare_exchange(
+				CAPTURE_COLLECTING,
+				CAPTURE_COLLECTING_LAST_SAVE,
+				Ordering::AcqRel,
+				Ordering::Acquire,
+			);
+			operation.request_id.clone()
+		};
+		loop {
+			{
+				let capture = self.manifest_capture.lock().unwrap();
+				let operation = capture
+					.as_ref()
+					.filter(|operation| operation.request_id == request_id)?;
+				if !operation.worker_active {
+					return operation.message.clone().filter(|_| operation.state == "complete");
+				}
+			}
+			thread::sleep(Duration::from_millis(25));
 		}
 	}
 
@@ -2414,6 +2475,7 @@ impl Core {
 			started_at,
 			crate::recovery::CAPTURE_TIMEOUT,
 			|| phase.load(Ordering::Acquire) == CAPTURE_CANCELLED || !self.queue.is_subscribed(client_id),
+			|| phase.load(Ordering::Acquire) == CAPTURE_COLLECTING_LAST_SAVE,
 			|path, freshness| {
 				// While stop or reload waits for its own quick save, only that save
 				// may commit; every other candidate stays eligible for a fallback.
